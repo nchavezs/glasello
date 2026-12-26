@@ -1,0 +1,7 @@
+{
+ "version": "1.5.4",
+ "sha256": "7f6d6b2073569658f076ac8d61cf12c6c7912a3075e3b4917de88d1256deaae8",
+ "tamano": 9265664,
+ "notas": "Repositorio nuevo y una sola descarga: Glasello-Setup.exe. Las actualizaciones se buscan ahora ahí. El programa es el mismo de la 1.5.3: Arke y HyperTask se instalan con un botón desde Ajustes, Apps.",
+ "notasEn": "Glasello is a macOS look for Windows 10 and 11: menu bar, Dock, Launchpad, Genie animation and island notifications.\n\n- Arke, a file explorer, and HyperTask, a light task manager, install with one button in Settings, Apps.\n- The problem log is off until you turn it on.\n- Edge, Chrome and other browsers have the Genie effect on Windows 10 too."
+}
