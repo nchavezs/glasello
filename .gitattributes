@@ -1,0 +1,6 @@
+# Sin esto, cada cambio de fin de línea aparecía como si el archivo entero fuera nuevo.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.sig binary
+update/** -text

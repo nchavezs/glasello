@@ -1,0 +1,214 @@
+"""Arma macOS Suite como programa propio: app/out/Glasello-Setup.exe
+
+  python app/build.py            todo (el motor, solo la primera vez)
+  python app/build.py instalador solo la ventana del instalador, con lo ya compilado
+  python app/build.py ajustes    solo la ventana de ajustes, para probarla con --prueba
+  python app/build.py mods       solo los mods
+
+Necesita el compilador de Windhawk, Visual Studio Build Tools (C++) y el SDK de .NET.
+Los mods que lleva están en mods.json.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+aqui = Path(__file__).resolve().parent
+VERSION = (aqui / "version.txt").read_text().strip()
+raiz = aqui.parent
+salida = aqui / "out"
+sys.path.insert(0, str(raiz / "tools"))
+sys.path.insert(0, str(aqui))
+from settings_en import EN  # noqa: E402
+
+# Lo que hace falta de Python va en un entorno aparte.
+entorno = salida / ".venv"
+python = entorno / "Scripts" / "python.exe"
+if Path(sys.executable).resolve() != python.resolve():
+    if not python.exists():
+        subprocess.run([sys.executable, "-m", "venv", str(entorno)], check=True)
+        subprocess.run([str(python), "-m", "pip", "-q", "--disable-pip-version-check", "install", "pyyaml", "pillow"], check=True)
+    sys.exit(subprocess.run([str(python), __file__, *sys.argv[1:]]).returncode)
+import yaml  # noqa: E402
+import icon as icono  # noqa: E402
+
+windhawk = Path(os.environ["ProgramFiles"]) / "Windhawk"
+MODS = json.loads((aqui / "mods.json").read_text(encoding="utf-8"))
+
+
+def correr(orden, **k):
+    r = subprocess.run(orden, capture_output=True, text=True, encoding="utf-8", errors="replace", **k)
+    if r.returncode:
+        texto = r.stdout + r.stderr
+        lineas = list(dict.fromkeys(l for l in texto.splitlines() if "error" in l.lower())) or texto.splitlines()[-20:]
+        sys.exit("NO compila:\n" + "\n".join(lineas[:25]))
+    return r.stdout
+
+
+def cabecera(codigo, dato):
+    return [m.strip() for m in re.findall(rf"(?m)^// @{dato}[ \t]+(.+?)[ \t]*$", codigo)]
+
+
+def esquema(codigo, mod):
+    """Los ajustes, tal como los declara el mod, con su inglés de settings_en.py."""
+    bloque = codigo.split("// ==WindhawkModSettings==\n/*\n")[1].split("*/")[0]
+    ingles = lambda t: EN.get(t, t)
+    secciones = []
+    grupos = yaml.safe_load(bloque)
+    sueltos = [g for g in grupos if not isinstance(g[next(k for k in g if k[0] != "$")], list)]
+    if sueltos:  # un mod sin secciones: todo en una
+        s = mod["seccion"]
+        ajustes = []
+        for a in sueltos:
+            k = next(x for x in a if x[0] != "$")
+            v = a[k]
+            es = lambda x: str(a.get(x + ":es-ES") or a.get(x) or "")
+            ajustes.append({"clave": k, "tipo": "si" if isinstance(v, bool) else "numero" if isinstance(v, int) else "texto", "defecto": v,
+                            "nombreEs": es("$name"), "nombreEn": str(a.get("$name", k)), "ayudaEs": es("$description"), "ayudaEn": str(a.get("$description", "")),
+                            "opciones": [{"valor": str(x), "es": str(t), "en": str(t)} for o in a.get("$options", []) for x, t in o.items()]})
+        secciones.append({"clave": mod["id"], "es": s["es"], "en": s["en"], "ajustes": ajustes})
+    for grupo in [g for g in grupos if g not in sueltos]:
+        clave = next(k for k in grupo if k[0] != "$")
+        ajustes = []
+        for a in grupo[clave]:
+            k = next(x for x in a if x[0] != "$")
+            v = a[k]
+            tipo = "si" if isinstance(v, bool) else "numero" if isinstance(v, int) else "lista" if isinstance(v, list) else "texto"
+            nombre, ayuda = str(a.get("$name", k)), str(a.get("$description", ""))
+            sin_numero = lambda t: re.sub(r"\s*(Opciones en las? secci(ón|ones)|Options in sections?) [\d ato]+\.", "", t)
+            opciones = [{"valor": str(x), "es": str(t), "en": ingles(str(t))} for o in a.get("$options", []) for x, t in o.items()]
+            if (clave, k) == ("minimize", "web_apps"):
+                v = ""  # propio de este equipo
+            ajustes.append({"clave": f"{clave}.{k}", "tipo": tipo, "defecto": "\n".join(map(str, v)).strip() if tipo == "lista" else v,
+                            "nombreEs": nombre, "nombreEn": ingles(nombre), "ayudaEs": sin_numero(ayuda), "ayudaEn": sin_numero(ingles(ayuda)) if ayuda else "",
+                            "opciones": opciones})
+        titulo = grupo["$name"]
+        secciones.append({"clave": clave, "es": titulo, "en": ingles(titulo), "ajustes": ajustes})
+    if i := mod.get("interruptor"):  # el servicio lo pone o lo quita (ver Enabled en service.cpp)
+        secciones[0]["ajustes"].insert(0, {"clave": "suite.enabled", "tipo": "si", "defecto": i["defecto"], "nombreEs": i["es"], "nombreEn": i["en"],
+                                           "ayudaEs": i["ayudaEs"], "ayudaEn": i["ayudaEn"], "opciones": []})
+    return {"id": mod["id"], "es": mod["nombre"]["es"], "en": mod["nombre"]["en"], "secciones": secciones}
+
+
+def compilar_mod(mod, codigo, motor):
+    clang = windhawk / "Compiler/bin/clang++.exe"
+    incluir = next(p for p in sorted((windhawk / "Compiler").rglob("windhawk_api.h")))
+    opciones = " ".join(cabecera(codigo, "compilerOptions")).split()
+    marca = hashlib.sha256(codigo.encode()).hexdigest()[:8]
+    nombre = f"{mod['id']}_{VERSION}_{marca}.dll"
+    procesos, listos = [], []
+    # Dos veces: para el motor propio y para el de Windhawk, que es el que se usa si está abierto.
+    arquitecturas = cabecera(codigo, "architecture") or ["x86", "x86-64"]
+    for bits, destino, sitio, enlace in [(b, d, s, e) for b, d, a in (("64", "x86_64-w64-mingw32", "x86-64"), ("32", "i686-w64-mingw32", "x86")) if a in arquitecturas
+                                         for s, e in (("Mods", motor / b / "macsuite-engine.lib"),
+                                                      ("ConWindhawk", windhawk / "Engine/2.0.0" / b / "windhawk.lib"))]:
+        carpeta = salida / "paquete/Engine" / sitio / bits
+        guardado = salida / "compilados" / sitio / bits / nombre  # si el código no cambió, no se compila otra vez
+        for c in (carpeta, guardado.parent):
+            c.mkdir(parents=True, exist_ok=True)
+        listos.append((guardado, carpeta))
+        orden = [str(clang), "-std=c++23", "-O2", "-shared", "-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00",
+                 "-D_WIN32_IE=0x0A00", "-DNTDDI_VERSION=0x0A000008", "-D__USE_MINGW_ANSI_STDIO=0", "-DWH_MOD", "-DMACSUITE_APP", f"-ffile-prefix-map={raiz}=.",
+                 f'-DWH_MOD_ID=L"{mod["id"]}"', f'-DWH_MOD_VERSION=L"{VERSION}"', str(enlace),
+                 "-x", "c++", str(raiz / mod["archivo"]), "-x", "none", "-include", str(incluir), "-target", destino, "-Wl,-s",
+                 "-Wl,--export-all-symbols", "-o", str(guardado.with_suffix(".parte")), *opciones]
+        if not guardado.exists():
+            procesos.append((bits, guardado, subprocess.Popen(orden, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")))
+        for f in ("libc++.whl", "libunwind.whl"):
+            shutil.copy2(windhawk / "ModsRuntime" / bits / f, carpeta)
+    for bits, guardado, p in procesos:
+        texto = p.communicate()[0]
+        if p.returncode:
+            sys.exit(f"{mod['id']} ({bits} bits) NO compila:\n" + "\n".join(l for l in texto.splitlines() if "error" in l)[:3000])
+        for viejo in guardado.parent.glob(f"{mod['id']}_*.dll"):
+            viejo.unlink()
+        guardado.with_suffix(".parte").replace(guardado)
+    for guardado, carpeta in listos:
+        shutil.copy2(guardado, carpeta)
+    return nombre
+
+
+def servicio(destino):
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    vs = subprocess.run([str(vswhere), "-latest", "-products", "*", "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
+    obra = salida / "obra"
+    obra.mkdir(exist_ok=True)
+    guion = obra / "servicio.cmd"
+    guion.write_text(f'@echo off\r\nchcp 65001 >nul\r\ncall "{vs}\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul || exit /b 1\r\n'
+                     f'cl /nologo /utf-8 /std:c++20 /EHsc /O1 /MT /W3 "{aqui}\\service\\service.cpp" /Fo"{obra}\\\\" /Fe"{destino}" '
+                     '/link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /guard:cf advapi32.lib user32.lib\r\n', encoding="utf-8")
+    correr(["cmd", "/d", "/c", str(guion)], cwd=obra)
+
+
+def dotnet(proyecto, destino):
+    correr(["dotnet", "build", str(proyecto), "-c", "Release", "-nologo", "-v", "q", "-o", str(destino), f"-p:Version={VERSION}"])
+
+
+def instalador():
+    dotnet(aqui / "installer/Installer.csproj", salida / "instalador")
+    final = salida / "Glasello-Setup.exe"
+    shutil.copy2(salida / "instalador/Glasello-Setup.exe", final)
+    print(f"Instalador: {final} ({final.stat().st_size / 1e6:.1f} MB)")
+
+
+salida.mkdir(exist_ok=True)
+if sys.argv[1:] == ["instalador"]:
+    sys.exit(instalador())
+if sys.argv[1:] != ["mods"]:
+    icono.guardar(salida)
+codigos = {m["id"]: (raiz / m["archivo"]).read_text(encoding="utf-8").replace("\r\n", "\n") for m in MODS}
+(salida / "esquema.json").write_text(json.dumps([esquema(codigos[m["id"]], m) for m in MODS], ensure_ascii=False, indent=1), encoding="utf-8")
+if sys.argv[1:] == ["mods"]:
+    sys.exit([print(m["id"], compilar_mod(m, codigos[m["id"]], salida / "motor")) for m in MODS] and 0)
+dotnet(aqui / "settings/Settings.csproj", salida / "ajustes")
+print("Ventana de ajustes: lista")
+if sys.argv[1:] == ["ajustes"]:
+    sys.exit()
+
+motor = salida / "motor"
+if not (motor / "32/macsuite-engine.lib").exists():
+    subprocess.run([sys.executable, str(aqui / "engine/build_engine.py")], check=True)
+paquete = salida / "paquete"
+shutil.rmtree(paquete, ignore_errors=True)
+app = paquete / "App"
+(app / "Motor/2.0.0").mkdir(parents=True)
+(app / "Codigo").mkdir()
+lista = []
+for m in MODS:
+    codigo = codigos[m["id"]]
+    dll = compilar_mod(m, codigo, motor)
+    arquitecturas = cabecera(codigo, "architecture") or ["x86", "x86-64"]
+    lista.append({"id": m["id"], "dll": dll, "version": VERSION, "include": "|".join(cabecera(codigo, "include")),
+                  "exclude": "|".join(e for e in cabecera(codigo, "exclude") if e != "codebase-memory-mcp.exe"),
+                  "includeCustom": "|".join(m["incluir_tambien"]), "architecture": "|".join(arquitecturas), "enWindhawk": m["en_windhawk"]})
+    (app / "Codigo" / Path(m["archivo"]).name).write_text(codigo, encoding="utf-8")
+    print(f"{m['id']}: compilado")
+(app / "Motor/2.0.0/engine.ini").write_text("[Storage]\r\nPortable=0\r\nAppDataPath=%ProgramData%\\macOS Suite\\Engine\r\n"
+                                            "RegistryKey=HKLM\\SOFTWARE\\macOS Suite\\Engine\r\n", encoding="utf-16", newline="")
+for bits in ("64", "32"):
+    carpeta = app / "Motor/2.0.0" / bits
+    carpeta.mkdir()
+    shutil.copy2(motor / bits / "macsuite-engine.dll", carpeta)
+    for f in ("msdia140_windhawk.dll", "symsrv_windhawk.dll", "symsrv.yes"):
+        shutil.copy2(windhawk / "Engine/2.0.0" / bits / f, carpeta)
+servicio(app / "macsuite-servicio.exe")
+print("Servicio: listo")
+shutil.copy2(salida / "ajustes/macOS Suite.exe", app)
+shutil.copy2(motor / "LICENCIA-Windhawk-GPL3.txt", app / "LICENCIA.txt")
+(app / "LEEME.txt").write_text(
+    f"Glasello {VERSION}\n\nPrograma libre, con licencia GPL-3.0 (LICENCIA.txt). El código de los mods está en Codigo.\n"
+    "Usa el motor de Windhawk 2.0.0-beta.1, de Michael Maltsev (https://github.com/ramensoftware/windhawk), con otros\n"
+    "nombres de archivo; los cambios están en app/engine/build_engine.py. No es un producto de Windhawk ni de Apple.\n"
+    "Los créditos de cada parte están al principio del código del mod.\n", encoding="utf-8")
+shutil.copy2(aqui / "engine/build_engine.py", app / "Codigo")
+(salida / "mods-instalar.json").write_text(json.dumps(lista, ensure_ascii=False), encoding="utf-8")
+with zipfile.ZipFile(salida / "paquete.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for f in sorted(paquete.rglob("*")):
+        if f.is_file():
+            z.write(f, f.relative_to(paquete).as_posix())
+instalador()

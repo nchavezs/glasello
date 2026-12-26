@@ -1,0 +1,6 @@
+/app/out/
+bin/
+obj/
+*.dll
+*.tmp
+__pycache__/
