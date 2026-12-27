@@ -113,8 +113,7 @@ namespace MacSuite
                     {
                         PorDefecto(m.id, k, traerAjustes ? AjustesDeWindhawk(lm, m) : null);
                         EstilosDeAntes(k);
-                        k.DeleteValue("suite.report", false);  // el registro de fallos se enciende a mano; hasta la 1.5.1 venía encendido en Windows 10
-                        try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacSuite", "informe.log")); } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+                        k.DeleteValue("suite.report", false);  // el registro de fallos, que hubo hasta la 1.5.6
                         // Lo único que puede cambiar quien no es administrador: los ajustes. Nunca qué archivo se carga.
                         var permisos = k.GetAccessControl();
                         permisos.AddAccessRule(new RegistryAccessRule(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),

@@ -25,8 +25,6 @@ namespace MacSuite
                 catch (Exception e) { MessageBox.Show((e.InnerException ?? e).Message, "Glasello", MessageBoxButton.OK, MessageBoxImage.Warning); return 1; }
             }
             var prueba = args.Contains("--prueba");
-            int f = Array.IndexOf(args, "--fuente");
-            if (f >= 0 && (f + 1 >= args.Length || !Actualizar.PonerFuente(args[f + 1]))) return 2;
             if (args.Contains("--buscar")) return 0;  // la tarea diaria de la 1.1.0, si aún existe
             using (var unica = new Mutex(true, @"Local\MacSuite.Ajustes" + (prueba ? ".Prueba" : ""), out bool primera))
             {
@@ -42,7 +40,6 @@ namespace MacSuite
                 if (prueba) Tema.Forzado = args.Contains("--claro") ? false : args.Contains("--oscuro") ? true : (bool?)null;
                 Tema.Aplicar(app.Resources, true);
                 if (!prueba && datos.EnMarcha() == false) Task.Run(() => { try { Datos.Poner(true); } catch (Exception) { } });  // el estado lo dice la ventana
-                Task.Run(() => datos.LimpiarRegistro());
                 int pag = Array.IndexOf(args, "--pagina");
                 return app.Run(new Ventana(datos, pag >= 0 && pag + 1 < args.Length ? args[pag + 1] : "inicio"));
             }

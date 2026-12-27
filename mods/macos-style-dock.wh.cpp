@@ -552,51 +552,13 @@ inline PCWSTR Tr(PCWSTR spanish, PCWSTR english) {
 }
 
 #ifdef MACSUITE_APP
-// What the mod says, also to a file, when the settings program asks for a report (--informe):
-// the Explorer of a PC without any tools has no other way to tell what fails.
-inline std::atomic<bool> g_report{false};  // read at each start: the Explorer may keep this DLL between two of them
-inline void Note(bool everywhere, PCWSTR format, ...) {
-#ifdef DOCK10_HARNESS
-    va_list all;
-    va_start(all, format);
-    vfwprintf(stderr, format, all);
-    va_end(all);
-    fwprintf(stderr, L"\n");
-    return;
-#endif
-    static const bool explorer = GetModuleHandleW(nullptr) == GetModuleHandleW(L"explorer.exe");
-    if (!g_report || (!explorer && !everywhere)) return;
-    static std::mutex lock;
-    WCHAR text[1200], folder[MAX_PATH];
-    va_list args;
-    va_start(args, format);
-    _vsnwprintf_s(text, _TRUNCATE, format, args);
-    va_end(args);
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", folder, MAX_PATH)) return;
-    std::wstring path = std::wstring(folder) + L"\\MacSuite";
-    CreateDirectoryW(path.c_str(), nullptr);
-    path += L"\\informe.log";
-    std::lock_guard<std::mutex> guard(lock);
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER size{};
-    if (GetFileSizeEx(file, &size) && size.QuadPart < 4 * 1024 * 1024) {
-        SYSTEMTIME now;
-        GetLocalTime(&now);
-        WCHAR line[1300];
-        const int n = _snwprintf_s(line, _TRUNCATE, L"%02d:%02d:%02d.%03d %lu %ls\r\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, GetCurrentThreadId(), text);
-        char out[4000];
-        const int m = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, line, n, out, sizeof(out), nullptr, nullptr) : 0;
-        DWORD written;
-        if (m > 0) WriteFile(file, out, m, &written, nullptr);
-    }
-    CloseHandle(file);
-}
+// The program writes nothing down: what the mod says is left out of it.
 #undef Wh_Log
-#define Wh_Log(message, ...) suite::Note(false, L"[%d] " message, __LINE__ __VA_OPT__(, ) __VA_ARGS__)
-#define Log_All(message, ...) suite::Note(true, L"[%d] " message, __LINE__ __VA_OPT__(, ) __VA_ARGS__)  // from any program
+#ifdef DOCK10_HARNESS
+#define Wh_Log(message, ...) ((void)fwprintf(stderr, L"[%d] " message L"\n", __LINE__ __VA_OPT__(, ) __VA_ARGS__))
 #else
-#define Log_All Wh_Log
+#define Wh_Log(message, ...) ((void)0)
+#endif
 #endif
 
 // Windows 10 has no Taskbar.View, no Fluent icons and no round windows.
@@ -1447,7 +1409,6 @@ static UINT StoreLaunchMessage() {
 static bool MacGenieStoreLaunch(HWND hWnd);
 static void MacGenieLaunchCommit(HWND hWnd, LONG_PTR originalExStyle, BOOL cloaked);
 static void MacGenieHoldForWebPage(HWND hWnd);  // before the ghost goes
-static void MacSnapForget(HWND hWnd);
 std::mutex g_CacheMutex;
 
 // --- SETTINGS ---
@@ -3078,9 +3039,6 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         g_AnimActive.erase(data->hRealWnd);
     }
-    if (data->isRising && IsWindow(data->hRealWnd) && !IsIconic(data->hRealWnd)) {
-        MacSnapForget(data->hRealWnd);
-    }
     // With rapid clicks an earlier minimize can land after the restore that
     // turned the genie around; the last click wins.
     if (data->isRising && !data->deferredMinimize && !g_unloading.load(std::memory_order_relaxed) &&
@@ -3523,8 +3481,6 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     QueryPerformanceCounter(&qpcStart);
 
     MacGeniePacer pacer;
-    int counted = 0, late = 0, slowestAt = 0;          // for the report: frames, and those that came a refresh too late
-    LONGLONG lastGiven = 0, slowest = 0;
     BOOL firstFrame = TRUE;
     MacGenieLanded landed;
     if (data->game && !data->isRising && !data->veil && !IsIconic(data->hRealWnd)) landed.hiding = GetTickCount64();
@@ -3615,15 +3571,6 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
                 pacer.Shown();
             }
 
-            {
-                LARGE_INTEGER at;
-                QueryPerformanceCounter(&at);
-                if (counted++) {
-                    if (at.QuadPart - lastGiven > slowest) slowest = at.QuadPart - lastGiven, slowestAt = counted;
-                    late += at.QuadPart - lastGiven > pacer.period * 3 / 2;
-                }
-                lastGiven = at.QuadPart;
-            }
             PlaceGenieFrame(hGhost, data->dock, firstFrame, MacGenieWide(shape, tt));
 
             if (lastFrame && data->game && !data->deferredMinimize && !landed.Over(data)) {
@@ -3671,8 +3618,6 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     }
 
     if (!renderOk) MacGenieSkipRender(data);
-    else Log_All(L"[genie] %s%s, %dx%d, by %s: %d frames, %d late, the longest wait %.1f ms, before the %dth; the screen, one each %.1f ms; it lasts %.0f", data->opening ? L"opening, " : L"", data->isRising ? L"up" : L"down", W, H,
-                gpu ? L"the card" : L"hand", counted, late, slowest * 1000.0 / qpcFreq.QuadPart, slowestAt, pacer.period * 1000.0 / qpcFreq.QuadPart, (double)totalMs);
 
     // -------------------- COMMON TEARDOWN (identical to the modern engine) -----
     MacGenieForget(data);
@@ -3801,9 +3746,6 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         g_AnimActive.erase(data->hRealWnd);
     }
-    if (data->isRising && IsWindow(data->hRealWnd) && !IsIconic(data->hRealWnd)) {
-        MacSnapForget(data->hRealWnd);
-    }
     // With rapid clicks an earlier minimize can land after the restore that
     // turned the genie around; the last click wins.
     if (data->isRising && !data->deferredMinimize && !g_unloading.load(std::memory_order_relaxed) &&
@@ -3895,115 +3837,6 @@ static MacGenieRole MacGenieRoleOf(HWND hWnd, bool rising) {
 // A capture of a window that hasn't drawn itself yet: one flat colour (a Store
 // app's splash, or a bare background), as happens when it's minimized again
 // right after being restored.
-// Pictures of minimized windows are also kept on disk, so restoring still
-// animates after the mod is recompiled or Explorer restarts. One file per
-// window, removed once the window is restored or gone.
-static std::wstring MacSnapFolder() {
-    wchar_t root[MAX_PATH];
-    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
-    if (!length || length >= MAX_PATH) return L"";
-    std::wstring folder = std::wstring(root) + L"\\MacSuite";
-    CreateDirectoryW(folder.c_str(), nullptr);
-    folder += L"\\snap";
-    CreateDirectoryW(folder.c_str(), nullptr);
-    return folder;
-}
-
-static std::wstring MacSnapPath(HWND hWnd) {
-    std::wstring folder = MacSnapFolder();
-    DWORD pid = 0;
-    if (folder.empty() || !GetWindowThreadProcessId(hWnd, &pid)) return L"";
-    return folder + L"\\" + std::to_wstring((unsigned)(UINT_PTR)hWnd) + L"-" +
-           std::to_wstring(pid) + L".bin";
-}
-
-struct MacSnapData {
-    HWND hWnd;
-    int w, h, waitMs;
-};
-
-// On a worker, once the genie has landed: the window's own thread is waiting to
-// minimize, and writing several megabytes while it flies could make it stumble.
-static DWORD WINAPI MacSnapWriteThread(LPVOID param) {
-    const MacSnapData snap = *(MacSnapData*)param;
-    delete (MacSnapData*)param;
-    // Not waited for when the mod is being unloaded: that is what it is kept for.
-    for (int left = snap.waitMs; left > 0 && !g_unloading.load(std::memory_order_relaxed); left -= 20) Sleep(20);
-    // Back already, or gone.
-    if (!IsWindow(snap.hWnd) || !IsIconic(snap.hWnd)) return 0;
-    const std::wstring path = MacSnapPath(snap.hWnd);
-    const size_t size = (size_t)snap.w * snap.h * 4;
-    std::unique_ptr<BYTE[]> bytes(new (std::nothrow) BYTE[8 + size]);
-    if (path.empty() || !bytes) return 0;
-    {
-        std::lock_guard<std::mutex> lock(g_CacheMutex);
-        auto it = g_SnapshotCache.find(snap.hWnd);
-        if (it == g_SnapshotCache.end() || it->second.w != snap.w || it->second.h != snap.h) return 0;
-        memcpy(bytes.get() + 8, it->second.pBits, size);
-    }
-    memcpy(bytes.get(), &snap.w, 4);
-    memcpy(bytes.get() + 4, &snap.h, 4);
-    std::wstring temp = path + L".tmp";
-    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        bool whole = WriteFile(file, bytes.get(), (DWORD)(8 + size), &written, nullptr) && written == 8 + size;
-        CloseHandle(file);
-        // Never leave half a picture where it would be read.
-        if (!whole || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileW(temp.c_str());
-        }
-        // Restored while it was being written: its picture is not needed any more.
-        if (!IsIconic(snap.hWnd)) DeleteFileW(path.c_str());
-    }
-    return 0;
-}
-
-static void MacSnapSave(HWND hWnd, int w, int h, int waitMs) {
-    if (w <= 0 || h <= 0) return;
-    MacSnapData* snap = new (std::nothrow) MacSnapData{hWnd, w, h, waitMs};
-    if (snap && !MacGenieSpawnWorker(MacSnapWriteThread, snap)) delete snap;
-}
-
-static bool MacSnapLoad(HWND hWnd, void* pixels, int w, int h) {
-    std::wstring path = MacSnapPath(hWnd);
-    if (path.empty()) return false;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    int size[2] = {};
-    DWORD read = 0;
-    DWORD bytes = (DWORD)((size_t)w * h * 4);
-    bool ok = ReadFile(file, size, 8, &read, nullptr) && read == 8 && size[0] == w &&
-              size[1] == h && ReadFile(file, pixels, bytes, &read, nullptr) && read == bytes;
-    CloseHandle(file);
-    return ok;
-}
-
-static void MacSnapForget(HWND hWnd) {
-    std::wstring path = MacSnapPath(hWnd);
-    if (!path.empty()) DeleteFileW(path.c_str());
-}
-
-// Files left by windows that no longer exist.
-static void MacSnapCleanUp() {
-    std::wstring folder = MacSnapFolder();
-    if (folder.empty()) return;
-    WIN32_FIND_DATAW found;
-    HANDLE find = FindFirstFileW((folder + L"\\*").c_str(), &found);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        unsigned window = 0, pid = 0;
-        DWORD owner = 0;
-        bool alive = swscanf_s(found.cFileName, L"%u-%u.bin", &window, &pid) == 2 &&
-                     GetWindowThreadProcessId((HWND)(UINT_PTR)window, &owner) && owner == pid;
-        if (!alive) DeleteFileW((folder + L"\\" + found.cFileName).c_str());
-    } while (FindNextFileW(find, &found));
-    FindClose(find);
-}
-
 // Set on the launch worker: a window just created is rarely drawn yet, and
 // still gets its opening genie.
 static thread_local bool g_genieLaunching = false;
@@ -4264,13 +4097,6 @@ static void MacGeniePlainWindow(HWND hWnd, DWORD* pixels, int w, int h) {
     const int bar = std::min(h, MulDiv(40, dpi ? dpi : 96, 96));
     std::fill_n(pixels, (size_t)w * bar, light ? 0xFFDEE3E9u : 0xFF202124u);
     std::fill_n(pixels + (size_t)w * bar, (size_t)w * (h - bar), light ? 0xFFF7F8F9u : 0xFF2B2C2Fu);
-}
-static thread_local struct { double icon = 0, ready = 0, look = 0; int looks = 0; } g_launchCost;  // for the report, in ms
-static double MacGenieNow() {
-    LARGE_INTEGER now, f;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&f);
-    return now.QuadPart * 1000.0 / f.QuadPart;
 }
 bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
                        BOOL cloakHidden = FALSE, BOOL deferredMinimize = FALSE,
@@ -4630,7 +4456,6 @@ bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
     // the animation (Potassiumuncher's taskbar fix) - and it also works on a
     // cloaked window (the rising-no-cache path), where a screen grab would not.
     auto CaptureNow = [&]() -> bool {
-        struct Timed { double from = MacGenieNow(); ~Timed() { g_launchCost.look += MacGenieNow() - from, g_launchCost.looks++; } } timed;
         HDC hTempDC = CreateCompatibleDC(hScreenDC);
         if (!hTempDC) return false;
         BITMAPINFO bmiTemp = bmi;
@@ -4730,10 +4555,6 @@ bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
         }
         data->opening = g_genieLaunching;
         data->holdEnd = !fromCache && !g_genieLaunching;
-        // After a recompile or an Explorer restart the picture is on disk.
-        if (!fromCache && !g_genieLaunching && MacSnapLoad(hWnd, data->pBits, w, h)) {
-            fromCache = TRUE;
-        }
         // A window that just appeared is often not drawn yet: give it a moment
         // (this is the launch worker, so the app keeps painting meanwhile).
         bool seen = false;  // drawn, and its picture taken: another took 35 ms more from who waits
@@ -4810,8 +4631,6 @@ bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
         if (hCacheBmp && pCacheBits) {
             memcpy(pCacheBits, data->pBits, (size_t)w * h * 4);
             g_SnapshotCache[hWnd] = { hCacheBmp, pCacheBits, w, h };
-            MacSnapSave(hWnd, w, h, data->durationMs +
-                                    (deferredMinimize ? data->unhideDurationMs : 0) + 300);
         } else if (hCacheBmp) {
             DeleteObject(hCacheBmp);
         }
@@ -8190,7 +8009,6 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         auto it = g_SnapshotCache.find(hWnd);
         if (it != g_SnapshotCache.end()) {
-            MacSnapForget(hWnd);
             DeleteObject(it->second.hBmp);
             g_SnapshotCache.erase(it);
         }
@@ -8416,8 +8234,6 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
     delete ld;
 
     g_launchShown = GetTickCount64();
-    const double began = MacGenieNow();
-    g_launchCost = {};
     WCHAR kind[40]{};
     GetClassNameW(hWnd, kind, ARRAYSIZE(kind));
     const bool store = _wcsicmp(kind, L"ApplicationFrameWindow") == 0;
@@ -8437,7 +8253,6 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
         if (SUCCEEDED(com)) CoUninitialize();
     };
     if (!store) findIcon();
-    g_launchCost.icon = MacGenieNow() - began;
 
     // Let the freshly-shown (still hidden) window paint; UWP apps stay DWM-cloaked
     // by the shell behind their splash for a while - wait (bounded) for that cloak
@@ -8461,7 +8276,6 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
     if (!wcscmp(kind, L"CabinetWClass") && MacGenieArkeRuns()) {
         auto here = [&] { return IsWindow(hWnd) && IsWindowVisible(hWnd) && !GetPropW(hWnd, kAbortProp) && !g_unloading.load(std::memory_order_relaxed); };
         while (here() && GetTickCount64() - g_launchShown < 500) Sleep(8);
-        if (!IsWindow(hWnd) || !IsWindowVisible(hWnd)) Log_All(L"[open] a folder left to Arke, after %.0f ms", MacGenieNow() - began);
     }
 
     // Still hidden by Windows after all that: a spare frame it never shows (the
@@ -8511,11 +8325,9 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
     if (store) findIcon();
 
     // Rising genie; reveals the real window at teardown the same way it was hidden.
-    g_launchCost.ready = MacGenieNow() - began;
     g_genieLaunching = true;
     StartMacGenieAnim(hWnd, TRUE, originalExStyle, hiddenByCloak);
     g_genieLaunching = false;
-    Log_All(L"[open] held %.0f ms before its genie: its icon %.0f, ready at %.0f, %d looks at it %.0f", MacGenieNow() - began, g_launchCost.icon, g_launchCost.ready, g_launchCost.looks, g_launchCost.look);
     {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         if (g_AnimActive.count(hWnd)) return 0;  // its teardown clears the marks
@@ -8531,7 +8343,6 @@ BOOL Init() {
     g_dockEngineActive = CreateEventW(nullptr, TRUE, TRUE, L"Local\\WinMac.Dock.OriginalGenie.v2");
     MacGenieLoadSettings();
     MacGenieReadWebBackground();
-    if (MacGenieIsExplorerProcess()) MacSnapCleanUp();
     g_unloading.store(false, std::memory_order_relaxed);
     g_hereMark = CreateEventW(nullptr, TRUE, TRUE, GenieMarkName(GetCurrentProcessId()).c_str());
     StartPlayerWatch();
@@ -8648,7 +8459,6 @@ bool PlaceSheet(HWND over, RECT const& body, float tail, BYTE alpha);
 void HideSheet();
 }
 namespace barplate { void FollowBehind(UINT ms); }  // the top bar
-namespace topbar { bool BrowserTest(); bool HasGenie(DWORD pid); }
 namespace launchpad {
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -10360,7 +10170,6 @@ struct Gpu {
 [[clang::no_destroy]] Gpu g_gpu;
 [[clang::no_destroy]] ComPtr<ID2D1DCRenderTarget> g_dcTarget;  // instead, where that can't be had
 Surface* g_onSurface = nullptr;          // between BeginOn and EndOn
-struct { double began = 0, draw = 0, back = 0, show = 0, wait = 0; } g_cost;  // where a frame's time goes, for the report
 // In an animation each frame is drawn as soon as the one before is given, and waits, ready,
 // for its turn (see genie::MacGeniePacer). Drawn after waiting for the screen instead, a card
 // that takes its time gave it when the screen had already gone by: every other one was lost.
@@ -10368,10 +10177,8 @@ std::optional<genie::MacGeniePacer> g_pacer;
 bool g_pacing = false;  // inside a frame that hasn't been given yet
 static bool ShowOn(HWND window, UPDATELAYEREDWINDOWINFO const& info) {
     const bool paced = std::exchange(g_pacing, false);
-    double from = Now();
-    if (paced) g_pacer->BeforeShowing(), g_cost.wait = Now() - from, from = Now();
+    if (paced) g_pacer->BeforeShowing();
     const bool done = UpdateLayeredWindowIndirect(window, &info);
-    g_cost.show += Now() - from;
     if (paced) g_pacer->Shown();
     return done;
 }
@@ -10465,7 +10272,6 @@ static bool CanvasFailed() {
 // What follows is drawn on `r` of the surface (its corner is 0, 0), up to EndOn.
 // What the surface has is under it only in `load`, if given.
 bool BeginOn(Surface& s, const RECT& r, const RECT* load = nullptr) {
-    g_cost.began = Now();
     if (g_dcTarget) return SUCCEEDED(g_dcTarget->BindDC(s.dc, &r));
     if (!s.bits) return false;
     if (!EnsureCanvas(r.right - r.left, r.bottom - r.top)) return CanvasFailed();
@@ -10491,8 +10297,6 @@ static suite::RowTeam& Team() {
 // Instead of EndDraw: what was drawn goes to the surface, only `store` of it if given.
 HRESULT EndOn(const RECT* store = nullptr) {
     HRESULT done = g_target->EndDraw();
-    const double drawn = Now();
-    g_cost.draw += drawn - g_cost.began;
     if (FAILED(done) || g_dcTarget) return done;
     RECT r = store ? *store : g_onRect;
     Surface& s = *g_onSurface;
@@ -10510,7 +10314,6 @@ HRESULT EndOn(const RECT* store = nullptr) {
         }
     });
     g_gpu.context->Unmap(g_gpu.back.Get(), 0);
-    g_cost.back += Now() - drawn;
     return S_OK;
 }
 
@@ -14558,11 +14361,6 @@ static bool RenderHeader() {
 // `pointer`: started by the pointer over the icons, nothing else changed. Anything
 // else that asks for frames gets a whole one first.
 bool g_wholeFrame = true;
-struct Paced {
-    PCWSTR what = nullptr;
-    int frames = 0, late = 0;
-    double last = 0, longest = 0, work = 0, total = 0;
-} g_paced;
 bool PrewarmStep(bool turning = false);
 double RefreshPeriod();
 
@@ -14575,7 +14373,6 @@ void StartFrames(bool pointer) {
         // so the first frames are not the slow ones. The pointer over the icons does
         // not wait for it: OnFrame does a piece at a time, where there is room.
         if (!g_skipPrewarm && !pointer) PrewarmPageTurn();
-        g_paced = {};
         g_frameTimer = true;
         g_lastFrame = Now();
         // Frames are paced by the screen (see OnFrame), not by a WM_TIMER, which
@@ -14634,28 +14431,6 @@ double RefreshPeriod() {
         if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &info)) && info.qpcRefreshPeriod) period = std::clamp((double)info.qpcRefreshPeriod / f.QuadPart, 0.002, 0.05);
     }
     return period;
-}
-
-// For the report: how each animation went.
-void NotePace(double began, bool last) {
-    Paced& p = g_paced;
-    const double period = RefreshPeriod(), gap = p.last > 0 ? began - p.last : 0;
-    p.last = began;
-    if (gap > 0) p.frames++, p.late += gap > period * 1.5, p.longest = std::max(p.longest, gap);
-    const double work = Now() - began - std::exchange(g_cost.wait, 0);
-    p.work = std::max(p.work, work), p.total += work;
-    const bool say = last && p.frames >= 6;
-    if (!say) return;
-    Wh_Log(L"[launchpad] %s: %d frames, %d late, the longest wait %.1f ms; its own work %.1f ms each, %.1f the most (drawing %.1f, from the card %.1f, to Windows %.1f); the screen, one each %.1f ms", p.what, p.frames, p.late,
-           p.longest * 1000, p.total * 1000 / (p.frames + 1), p.work * 1000, g_cost.draw * 1000 / (p.frames + 1), g_cost.back * 1000 / (p.frames + 1), g_cost.show * 1000 / (p.frames + 1), period * 1000);
-}
-
-// What moves now: each thing has its own line.
-void PaceOf(PCWSTR what, double now) {
-    if (g_paced.what == what) return;
-    if (g_paced.what) NotePace(now, true);
-    g_paced = {what};
-    g_cost = {};
 }
 
 void OnFrame() {
@@ -14870,7 +14645,6 @@ void OnFrame() {
     }
 
     const bool slid = SlideTabMark(dt);
-    PaceOf(g_moving || g_closing || g_appear < 1 ? g_closing ? L"closing" : L"opening" : slid ? L"another list" : g_scroll != g_scrollTarget ? L"page turn" : L"pointer", now);
     if (g_closing && g_appear <= 0) {
         HideNow();
         animating = false;
@@ -14921,7 +14695,6 @@ void OnFrame() {
         KillTimer(g_wnd, kTimerFrame);
         g_frameTimer = false;
         g_pacing = false;
-        NotePace(now, true);
         SetTimer(g_wnd, kTimerPrewarm, 40, nullptr);  // one piece of prewarming at a time
     } else if (g_wnd) {
         // Wait for the screen's next refresh, then draw the next frame: as
@@ -14936,7 +14709,6 @@ void OnFrame() {
                 DispatchMessageW(&m);
             }
         };
-        NotePace(now, false);
         if (std::exchange(g_pacing, false)) g_pacer->Wait();  // it had nothing to give
         drainInput();
         if (g_frameTimer && g_wnd) PostMessageW(g_wnd, WM_TIMER, kTimerFrame, 0);
@@ -15141,32 +14913,9 @@ struct LaunchDone {  // first in each: the last thing to go
     ~LaunchDone() { --g_launchThreads; }
 };
 
-// For that version: the main processes of Edge there are when it is asked for, and those that come.
-static DWORD WINAPI NoteEdge(void*) {
-    std::vector<DWORD> known;
-    const double from = Now();
-    for (bool first = true; Now() - from < 3; first = false, Sleep(15)) {
-        HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (all == INVALID_HANDLE_VALUE) break;
-        std::vector<PROCESSENTRY32W> edges;
-        PROCESSENTRY32W one{sizeof(one)};
-        for (BOOL more = Process32FirstW(all, &one); more; more = Process32NextW(all, &one)) if (!_wcsicmp(one.szExeFile, L"msedge.exe")) edges.push_back(one);
-        CloseHandle(all);
-        for (auto const& e : edges) {
-            if (std::find(known.begin(), known.end(), e.th32ProcessID) != known.end()) continue;
-            known.push_back(e.th32ProcessID);
-            const bool child = std::any_of(edges.begin(), edges.end(), [&](auto const& o) { return o.th32ProcessID == e.th32ParentProcessID; });
-            if (!child) Wh_Log(L"[edge] %s: %lu, genie %d, after %.0f ms", first ? L"already there" : L"started", e.th32ProcessID, topbar::HasGenie(e.th32ProcessID), (Now() - from) * 1000);
-        }
-    }
-    return 0;
-}
-
 static DWORD WINAPI LaunchAppAsyncThreadProc(LPVOID param) {
     LaunchDone done;
     std::unique_ptr<LaunchContext> ctx((LaunchContext*)param);
-    if (topbar::BrowserTest() && ctx->app.name.find(L"Edge") != std::wstring::npos) CloseHandle(CreateThread(nullptr, 0, NoteEdge, nullptr, 0, nullptr));
-    struct Told { std::wstring name; double from = Now(); ~Told() { Wh_Log(L"[open] %s: with Windows after %.0f ms", name.c_str(), (Now() - from) * 1000); } } told{ctx->app.name};
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (!ctx->app.isFile) RecordAppLaunch(ctx->app.name);  // files do not count as "most used" apps
     AllowSetForegroundWindow(ASFW_ANY);
@@ -15300,7 +15049,6 @@ static DWORD WINAPI LaunchAppAsyncThreadProc(LPVOID param) {
 }
 
 static void LaunchAppAsync(const App& app, bool asAdmin = false) {
-    Wh_Log(L"[open] asked for: %s", app.name.c_str());
     auto* ctx = new LaunchContext{app, asAdmin};
     if (!StartLaunchThread(LaunchAppAsyncThreadProc, ctx)) delete ctx;
 }
@@ -18528,14 +18276,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                         g_categoryFilter = (CategoryFilter)p;
                         g_scroll = g_scrollTarget = 0;
-                        const double from = Now();
-                        g_cost = {};
                         UpdateFilter();
-                        const double chosen = Now();
                         ComputeLayout();
                         Render();
-                        Wh_Log(L"[launchpad] list %d: chosen in %.1f ms, shown in %.1f (drawing %.1f, from the card %.1f, to Windows %.1f)", p, (chosen - from) * 1000,
-                               (Now() - chosen) * 1000, g_cost.draw * 1000, g_cost.back * 1000, g_cost.show * 1000);
                         if (g_tabMark.sliding) StartFrames(true);
                         return 0;
                     }
@@ -21749,13 +21492,16 @@ wuxm::ImageSource TrashIcon(bool full, wux::UIElement const& el) {
 // thread since it can take a moment with many drives.
 std::atomic<int> g_trashFull = -1;
 std::atomic<bool> g_trashChecking = false;
+std::atomic<UINT> g_trashTook = 0;  // ms of the last look: Windows goes through all that is in it
 PTP_WORK g_trashWork = nullptr;
 ULONG g_trashNotify = 0;  // the SHChangeNotifyRegister registration
 
 void CALLBACK CheckRecycleBin(PTP_CALLBACK_INSTANCE, PVOID, PTP_WORK) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SHQUERYRBINFO info{sizeof(info)};
+    const ULONGLONG from = GetTickCount64();
     if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info))) g_trashFull = info.i64NumItems > 0;
+    g_trashTook = (UINT)(GetTickCount64() - from);
     if (SUCCEEDED(co)) CoUninitialize();
     g_trashChecking = false;
     if (HWND w = g_modWindow) PostMessage(w, kTrashCheckedMessage, 0, 0);  // show it
@@ -29297,43 +29043,12 @@ bool AppMoved() {
 // With the opening genie on, most were already adjusted while hidden.
 constexpr UINT_PTR kFitTimer = 5;
 
-// For the report on Windows 10, where the engine leaves out the process a browser starts only to
-// call the one that is open (see build_engine.py): was this in each of them?
-bool BrowserTest() { return suite::IsWindows10() && Wh_GetIntSetting(L"suite.report") != 0; }
-bool HasGenie(DWORD pid) {
-    HANDLE mark = OpenEventW(SYNCHRONIZE, FALSE, genie::GenieMarkName(pid).c_str());
-    if (mark) CloseHandle(mark);
-    return mark != nullptr;
-}
-
 void OsdAppeared(HWND window);
 void CALLBACK WindowAppeared(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
     // Every control and tooltip of every app comes through here: out at once.
     if (object != OBJID_WINDOW || child != CHILDID_SELF || !g) return;
     if (event == EVENT_OBJECT_SHOW && g->settings.hud) OsdAppeared(window);
     const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
-#ifdef MACSUITE_APP
-    // For the report: how long a program took from its start to its first window.
-    if (DWORD pid = 0; event == EVENT_OBJECT_SHOW && (style & (WS_CHILD | WS_CAPTION)) == WS_CAPTION && !GetWindow(window, GW_OWNER) && GetWindowThreadProcessId(window, &pid)) {
-        static DWORD last = 0;
-        if (WCHAR cls[24]{}; BrowserTest() && GetClassNameW(window, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"Chrome_WidgetWin_1")) {
-            Wh_Log(L"[edge] a window, of %lu, genie %d", pid, HasGenie(pid));
-        }
-        if (HANDLE program = pid != last ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
-            FILETIME made, none, now;
-            WCHAR path[MAX_PATH]{};
-            DWORD length = ARRAYSIZE(path);
-            GetSystemTimeAsFileTime(&now);
-            auto ms = [](FILETIME t) { return (LONGLONG)(((ULONGLONG)t.dwHighDateTime << 32 | t.dwLowDateTime) / 10000); };
-            if (GetProcessTimes(program, &made, &none, &none, &none) && ms(now) - ms(made) < 30000 && QueryFullProcessImageNameW(program, 0, path, &length)) {
-                PCWSTR name = wcsrchr(path, L'\\');
-                Wh_Log(L"[open] %s: its window, %lld ms after its start", name ? name + 1 : path, ms(now) - ms(made));
-            }
-            CloseHandle(program);
-            last = pid;
-        }
-    }
-#endif
     if (!g->settings.fit) return;
     if ((style & WS_CHILD) || IsZoomed(window) ||
         ((style & WS_CAPTION) != WS_CAPTION && !(style & (WS_THICKFRAME | WS_MAXIMIZEBOX)))) {
@@ -32998,7 +32713,7 @@ using suite::kOwnDockPlate;
 constexpr UINT kMsgSettings = WM_APP + 1, kMsgIcon = WM_APP + 2, kMsgTrash = WM_APP + 3, kMsgAppBar = WM_APP + 4,
                kMsgQuit = WM_APP + 5, kMsgBinChanged = WM_APP + 6, kMsgIcons = WM_APP + 7, kMsgBadges = WM_APP + 8;
 constexpr UINT kMsgBring = WM_APP + 9, kMsgFollow = suite::kDockFollow, kMsgLens = WM_APP + 11, kMsgMenu = WM_APP + 12;
-constexpr UINT_PTR kTimerScan = 1, kTimerWatch = 2, kTimerReveal = 3, kTimerShow = 4, kTimerEdge = 5, kTimerSpring = 6, kTimerGlass = 7, kTimerGlassLate = 8, kTimerFresh = 9, kTimerLens = 10;
+constexpr UINT_PTR kTimerScan = 1, kTimerWatch = 2, kTimerReveal = 3, kTimerShow = 4, kTimerEdge = 5, kTimerSpring = 6, kTimerGlass = 7, kTimerGlassLate = 8, kTimerFresh = 9, kTimerLens = 10, kTimerBin = 11;
 constexpr WCHAR kEdgeClass[] = L"MacSuite.Dock10Edge";
 constexpr WCHAR kMenuClass[] = L"MacSuite.Dock10Menu";
 #ifdef DOCK10_HARNESS
@@ -33006,7 +32721,6 @@ constexpr UINT kMsgBreakGlass = WM_APP + 50;
 bool g_noGlass = false;
 #endif
 constexpr WCHAR kLensProp[] = L"MacSuite.Dock10Lens";  // for the tests: 2 if it is seen, and above how often it was lost
-constexpr WCHAR kLensWhyProp[] = L"MacSuite.Dock10LensWhy";  // of the glass window: the step and the error of the last time
 constexpr float kShadeRoom = 24;  // around the plate, for its shadow; in dips
 constexpr WCHAR kSavedTray[] = L"dock10.tray";  // the taskbar's auto-hide before the Dock, plus 1
 
@@ -33070,8 +32784,6 @@ struct State {
     int uselessRepairs = 0;   // of the glass (see CheckGlass)
     int badFrames = 0;
     unsigned nudges = 0;
-    int paced = 0, pacedLate = 0;  // for the report: frames of this movement, and those that came late
-    float pacedWorst = 0;
     ULONGLONG repairedAt = 0;
     bool glassGone = false;   // it can't be had now: a plain colour instead
     bool glassShown = false;  // what ApplyLook has put
@@ -33110,6 +32822,7 @@ struct State {
     LARGE_INTEGER last{};
     int hover = -1;
     ULONG binNotify = 0;
+    bool binAgain = false, binWaits = false;  // it changed while it was looked at; and a look is due
     std::vector<HWINEVENTHOOK> hooks;
     HWINEVENTHOOK frontMoves = nullptr;  // whether the window in front is maximized or not
     HWND watched = nullptr;
@@ -33318,7 +33031,7 @@ void AllowGlass(HWND w) {
     struct Accent { int state, flags; DWORD color; int animation; } accent{5, 0, 0, 0};
     struct Attribute { int id; void* data; UINT size; } attribute{19, &accent, sizeof(accent)};
     if (auto set = (BOOL(WINAPI*)(HWND, Attribute*))GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute")) {
-        Wh_Log(L"[dock10] glass, the old way: %d", set(w, &attribute));
+        set(w, &attribute);
     }
 }
 
@@ -34032,7 +33745,6 @@ struct Lens {
     void Lost() {
         const UINT32 why = (UINT32)winrt::to_hresult();
         Wh_Log(L"[dock10] lens lost at %d: 0x%08X", at.load(), why);
-        SetPropW(owner, kLensWhyProp, (HANDLE)(ULONG_PTR)((ULONG64)at << 32 | why));
         std::lock_guard hold(lock);
         if (!closed.exchange(true)) PostMessageW(tell, kMsgLens, 0, 0);
     }
@@ -34304,6 +34016,21 @@ bool Installed(std::wstring const& id) {
     return there;
 }
 
+// The app a shell item opens, as the taskbar names it; empty if Windows doesn't know.
+std::wstring AppIdOf(IShellItem* item, bool any = true) {  // not any: only what says it is an app
+    PWSTR id = nullptr;
+    std::wstring out;
+    if (any && g->resolver && SUCCEEDED(g->resolver->GetAppIDForShortcut(item, &id)) && id) out = id;
+    CoTaskMemFree(id);
+    if (!out.empty()) return out;
+    id = nullptr;
+    winrt::com_ptr<IShellItem2> more;  // a Store app says it itself
+    constexpr PROPERTYKEY kAppId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
+    if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(more.put()))) && SUCCEEDED(more->GetString(kAppId, &id)) && id) out = id;
+    CoTaskMemFree(id);
+    return out;
+}
+
 // What the taskbar has pinned, in its order. Windows keeps it as a list of shell items: one
 // byte, four with the length, and the item; 0xFF ends it.
 std::vector<std::wstring> TaskbarPins() {
@@ -34323,17 +34050,8 @@ std::vector<std::wstring> TaskbarPins() {
         at += length;
         winrt::com_ptr<IShellItem> item;
         if (FAILED(SHCreateItemFromIDList((PCIDLIST_ABSOLUTE)list.data(), IID_PPV_ARGS(item.put())))) continue;
-        PWSTR id = nullptr;
-        if (g->resolver && SUCCEEDED(g->resolver->GetAppIDForShortcut(item.get(), &id)) && id && *id) {
-            out.push_back(id);
-        } else if (auto more = item.try_as<IShellItem2>()) {  // a Store app says it itself
-            CoTaskMemFree(id);
-            id = nullptr;
-            constexpr PROPERTYKEY kAppId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
-            if (SUCCEEDED(more->GetString(kAppId, &id)) && id && *id) out.push_back(id);
-            else Wh_Log(L"[dock10] a pinned item without an app");
-        }
-        CoTaskMemFree(id);
+        if (std::wstring id = AppIdOf(item.get()); !id.empty()) out.push_back(std::move(id));
+        else Wh_Log(L"[dock10] a pinned item without an app");
     }
     return out;
 }
@@ -34612,11 +34330,18 @@ bool Place(float near_) {
             item.disc.Opacity(item.here);
         }
     };
+    // The icon in the hand stays in the Dock: from the first app's place to the last one's.
+    float first = -1, last = -1;
+    for (auto& item : g->items) {
+        if (item->kind != Kind::app) continue;
+        last = left + item->rest + item->width / 2;
+        if (first < 0) first = last;
+    }
     for (size_t i = 0; i < g->items.size(); i++) {
         auto& item = *g->items[i];
         const float home = left + item.rest + item.width / 2;
         if (item.at < 0) item.at = home;
-        if (&item == g->dragged) item.at = g->pointer;
+        if (&item == g->dragged) item.at = std::max(first, std::min(g->pointer, last));
         else go(item.at, home, 0.3f);
         go(item.here, 1, 0.01f);
         const float seen = &item == g->dragged ? item.at : item.at + spots[i].shift - under;
@@ -34762,7 +34487,6 @@ void Frame() {
     QueryPerformanceFrequency(&f);
     const float gap = (float)(now.QuadPart - g->last.QuadPart) / f.QuadPart, dt = std::clamp(gap, 0.001f, 0.05f);
     g->last = now;
-    if (g->paced++) g->pacedLate += gap > 0.026f, g->pacedWorst = std::max(g->pacedWorst, gap);
     const float want = g->over && !g->away && !g->menu && !g->dragged ? 1.0f : 0.0f;
     const float smooth = 1 - std::exp(-dt / std::max(0.02f, dock::g_animationMs / 1000.0f * 0.6f));
     g->amount += (want - g->amount) * smooth;
@@ -34792,8 +34516,6 @@ void Frame() {
         g->moving = false;
         PlaceInput();
         Publish();
-        if (g->paced > 30) Wh_Log(L"[dock10] moved: %d frames, %d over 26 ms, the longest %.0f ms", g->paced, g->pacedLate, g->pacedWorst * 1000);
-        g->paced = g->pacedLate = 0, g->pacedWorst = 0;
     }
 }
 
@@ -35736,7 +35458,14 @@ void Leave() {
     Decide();
 }
 
+// Deleting many files tells of each one: those that come during a look wait for another, later
+// the longer it takes, so a full Recycle Bin doesn't keep the processor busy.
 void CheckBin() {
+    if (g->binWaits) return;
+    if (dock::g_trashChecking) {
+        g->binAgain = true;
+        return;
+    }
     if (!dock::g_trashWork) dock::g_trashWork = CreateThreadpoolWork(dock::CheckRecycleBin, nullptr, nullptr);
     dock::CheckRecycleBinSoon();
 }
@@ -35835,7 +35564,8 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     GetCursorPos(&p);
                     RECT r{};
                     GetWindowRect(w, &r);
-                    if (!g->menu && !PtInRect(&r, p)) KillTimer(w, wp), Leave();
+                    // (With an icon in the hand it goes on: it is let go out there, and then nothing else says so.)
+                    if (!g->menu && !g->dragged && !PtInRect(&r, p)) KillTimer(w, wp), Leave();
                 } else if (wp == kTimerReveal) {
                     KillTimer(w, wp);
                     Decide();
@@ -35845,6 +35575,10 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (wp == kTimerGlass || wp == kTimerGlassLate) {
                     KillTimer(w, wp);
                     CheckGlass();
+                } else if (wp == kTimerBin) {
+                    KillTimer(w, wp);
+                    g->binWaits = false;
+                    CheckBin();
                 } else if (wp == kTimerFresh) {
                     FreshGlass();
                 } else if (wp == kTimerLens) {
@@ -35958,6 +35692,9 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 CheckBin();
                 return 0;
             case kMsgTrash:
+                if (std::exchange(g->binAgain, false) && !std::exchange(g->binWaits, true)) {
+                    SetTimer(w, kTimerBin, std::clamp<UINT>(dock::g_trashTook * 10, 250, 5000), nullptr);
+                }
                 for (auto& item : g->items) if (item->kind == Kind::trash) AskIcon(*item);
                 return 0;
             case kMsgSettings: {
@@ -36023,19 +35760,100 @@ LRESULT CALLBACK EdgeProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, msg, wp, lp);
 }
 
-// Files dragged to the Dock: into the Recycle Bin, or held over an app to bring its window.
-struct DropHere : winrt::implements<DropHere, IDropTarget> {
-    bool files = false;
+// A program's path as the taskbar writes it: those in Windows' own folders start with the
+// folder's identifier. With the plain path its windows would get an icon of their own.
+std::wstring PathId(std::wstring const& path) {
+    for (KNOWNFOLDERID const& folder : {FOLDERID_System, FOLDERID_SystemX86, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_Windows}) {
+        PWSTR at = nullptr;
+        std::wstring const start = SUCCEEDED(SHGetKnownFolderPath(folder, 0, nullptr, &at)) && at ? std::wstring(at) + L'\\' : L"";
+        CoTaskMemFree(at);
+        WCHAR name[40];
+        if (start.empty() || _wcsnicmp(path.c_str(), start.c_str(), start.size()) || !StringFromGUID2(folder, name, ARRAYSIZE(name))) continue;
+        return name + path.substr(start.size() - 1);
+    }
+    return path;
+}
 
+// The app that is being dragged: one from the Start menu, a program, or a shortcut to one.
+// Empty: something else, more than one, or an app the Dock already keeps.
+std::wstring DraggedApp(IDataObject* data, bool& file) {
+    winrt::com_ptr<IShellItemArray> all;
+    winrt::com_ptr<IShellItem> item;
+    DWORD count = 0;
+    if (!data || FAILED(SHCreateShellItemArrayFromDataObject(data, IID_PPV_ARGS(all.put()))) || FAILED(all->GetCount(&count)) || count != 1 ||
+        FAILED(all->GetItemAt(0, item.put()))) return {};
+    PWSTR text = nullptr;
+    auto program = [](PCWSTR path) { return path && !_wcsicmp(PathFindExtensionW(path), L".exe"); };
+    file = SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &text)) && text;
+    bool fits = !file || program(text);
+    if (file && !fits && !_wcsicmp(PathFindExtensionW(text), L".lnk")) {
+        constexpr PROPERTYKEY kTarget = {{0xB9B4B3FC, 0x2B51, 0x4A42, {0xB5, 0xD8, 0x32, 0x41, 0x46, 0xAF, 0xCF, 0x25}}, 2};
+        PWSTR target = nullptr;
+        auto more = item.try_as<IShellItem2>();
+        // (With no path it is to a Store app.)
+        fits = more && (FAILED(more->GetString(kTarget, &target)) || !target || !*target || program(target) || wcschr(target, L'!'));
+        CoTaskMemFree(target);
+    }
+    std::wstring const path = file ? text : L"";
+    CoTaskMemFree(text);
+    if (!fits) return {};
+    std::wstring id = AppIdOf(item.get(), file);
+    if (program(path.c_str()) && (id.empty() || SameId(id, path))) id = PathId(path);
+    if (id.empty() || !Installed(id)) return {};
+    for (auto const& kept : g->kept) if (SameId(kept, id)) return {};
+    return id;
+}
+
+// Files dragged to the Dock: into the Recycle Bin, or held over an app to bring its window. And
+// apps, to keep them: their icon is in the row, where it would stay, until they are let go.
+struct DropHere : winrt::implements<DropHere, IDropTarget> {
+    bool files = false, fromFile = false, placed = false;
+    std::wstring app;
+
+    void TakeOut() {
+        if (!std::exchange(placed, false)) return;
+        std::erase_if(g->kept, [&](auto const& k) { return SameId(k, app); });
+        Scan();
+    }
+    void Place() {
+        const Row row = LayOut();
+        float x = g->pointer - std::round((g->screen.right - g->screen.left - row.width) / 2);
+        std::vector<Item*> kept;  // those that are seen, without this one
+        bool open = false;
+        for (auto& item : g->items) {
+            if (item->kind == Kind::trash && x >= item->rest) return TakeOut();
+            if (item->kind != Kind::app) continue;
+            const bool same = SameId(item->id, app);
+            open = open || same;
+            if (item->pinned && !same) kept.push_back(item.get());
+            // A program can also be on its way to a window: over the middle of its icon, that comes.
+            if (!placed && fromFile && !same && !item->windows.empty() && std::fabs(x - item->rest - item->width / 2) < item->width / 4) return;
+        }
+        const float cell = Px(g_iconSize) + Px(dock::kIconSpacing * g_iconSize / 12);
+        if (!placed && !open) x += cell / 2;  // the row grows to both sides
+        const size_t slot = (size_t)std::clamp((int)std::floor(x / cell) - 1, 0, (int)kept.size());  // (after the Launchpad)
+        std::vector<std::wstring> now = g->kept;
+        std::erase_if(now, [&](auto const& k) { return SameId(k, app); });
+        auto at = slot < kept.size() ? std::find_if(now.begin(), now.end(), [&](auto const& k) { return SameId(k, kept[slot]->id); }) : now.end();
+        now.insert(at, app);
+        if (std::exchange(placed, true) && now == g->kept) return;
+        g->kept = std::move(now);
+        Scan();
+    }
     void Over(POINTL at) {
+        if (g->away) {  // put away: it comes as with the pointer alone
+            if (!std::exchange(g->waiting, true)) SetTimer(g->input, kTimerShow, std::max<UINT>(1, dock::g_showDelayMs), nullptr);
+            return;
+        }
         g->pointer = (float)(at.x - g->screen.left);
+        if (!app.empty()) Place();
         g->over = g->dropping = true;
         SetTimer(g->input, kTimerWatch, 60, nullptr);
         const int hover = ItemAt(g->pointer);
         if (hover != g->hover) {
             g->hover = hover;
             KillTimer(g->input, kTimerSpring);
-            if (hover >= 0 && g->items[hover]->kind == Kind::app) SetTimer(g->input, kTimerSpring, 700, nullptr);
+            if (hover >= 0 && !placed && g->items[hover]->kind == Kind::app) SetTimer(g->input, kTimerSpring, 700, nullptr);
         }
         PlaceInput();
         StartFrames();
@@ -36048,16 +35866,21 @@ struct DropHere : winrt::implements<DropHere, IDropTarget> {
     HRESULT __stdcall DragEnter(IDataObject* data, DWORD keys, POINTL at, DWORD* effect) noexcept override {
         FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         files = data && data->QueryGetData(&format) == S_OK;
+        app.clear();
+        placed = fromFile = false;
+        try { if (g) app = DraggedApp(data, fromFile); } catch (...) {}
         return DragOver(keys, at, effect);
     }
     HRESULT __stdcall DragOver(DWORD, POINTL at, DWORD* effect) noexcept override {
         try { if (g) Over(at); } catch (...) {}
-        *effect = g && OnBin() ? *effect & (DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK) : DROPEFFECT_NONE;
-        if (*effect & DROPEFFECT_MOVE) *effect = DROPEFFECT_MOVE;
+        const DWORD can = *effect & (DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK);
+        *effect = g && (placed || OnBin()) ? can : DROPEFFECT_NONE;
+        if (placed && g) *effect = can & DROPEFFECT_LINK ? DROPEFFECT_LINK : can & DROPEFFECT_COPY ? DROPEFFECT_COPY : can;
+        else if (*effect & DROPEFFECT_MOVE) *effect = DROPEFFECT_MOVE;
         return S_OK;
     }
     HRESULT __stdcall DragLeave() noexcept override {
-        if (g) Done(), Leave();
+        try { if (g) TakeOut(), Done(), Leave(); } catch (...) {}
         return S_OK;
     }
     HRESULT Recycle(IDataObject* data) {
@@ -36080,7 +35903,8 @@ struct DropHere : winrt::implements<DropHere, IDropTarget> {
         if (!g) return S_OK;
         try {
             Over(at);
-            if (OnBin()) Recycle(data);
+            if (std::exchange(placed, false)) SaveKept();
+            else if (OnBin()) Recycle(data);
         } catch (...) {}
         Done();
         Leave();
@@ -36437,62 +36261,12 @@ DWORD Life() {
     } catch (winrt::hresult_error const&) {}
     dock::DestroyPreview();
     dock::g_pointerOver = false;
-    if (g->glass) RemovePropW(g->glass, kLensWhyProp);
     for (HWND w : {g->input, g->view, g->glass, g->inbox}) if (w) DestroyWindow(w);
     g = nullptr;
     state = {};
     for (PCWSTR cls : {kOwnDockClass, kOwnDockPlate, kOwnDockInput, kEdgeClass, kMenuClass, dock::kWindowClass}) UnregisterClassW(cls, module);
     if (queue) queue->Release();
     winrt::uninit_apartment();
-    return 0;
-}
-
-// For the report, where it is on: a thread with windows that doesn't answer, and where it is.
-void NoteStuck(PCWSTR who, HWND w) {
-#ifdef _WIN64
-    DWORD_PTR answer;
-    SetLastError(0);
-    if (!w || !IsWindow(w) || SendMessageTimeoutW(w, WM_NULL, 0, 0, SMTO_NORMAL, 3000, &answer)) return;
-    if (const DWORD why = GetLastError(); why && why != ERROR_TIMEOUT) return;
-    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, GetWindowThreadProcessId(w, nullptr));
-    if (!thread) return;
-    // While it is stopped it may hold any lock: nothing is asked of Windows then but this.
-    static DWORD64 stack[2048];
-    size_t count = 0;
-    alignas(16) CONTEXT at{};
-    at.ContextFlags = CONTEXT_CONTROL;
-    if (SuspendThread(thread) != (DWORD)-1) {
-        if (GetThreadContext(thread, &at)) {
-            SIZE_T got = 0;
-            ReadProcessMemory(GetCurrentProcess(), (void*)at.Rsp, stack, sizeof(stack), &got);  // (less, near its end)
-            if (!got) ReadProcessMemory(GetCurrentProcess(), (void*)at.Rsp, stack, 4096 - (at.Rsp & 4095), &got);
-            count = got / 8;
-        }
-        ResumeThread(thread);
-    }
-    CloseHandle(thread);
-    std::wstring line;
-    int found = 0;
-    for (size_t i = 0; i <= count && found < 28; i++) {
-        const DWORD64 code = i ? stack[i - 1] : at.Rip;
-        MEMORY_BASIC_INFORMATION info{};
-        if (code < 65536 || !VirtualQuery((void*)code, &info, sizeof(info)) || !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) || info.Type != MEM_IMAGE) continue;
-        WCHAR path[MAX_PATH]{}, one[120];
-        if (!GetModuleFileNameW((HMODULE)info.AllocationBase, path, MAX_PATH)) continue;
-        PCWSTR name = wcsrchr(path, L'\\');
-        _snwprintf_s(one, _TRUNCATE, L" %.40ls+%llX", name ? name + 1 : path, code - (DWORD64)info.AllocationBase);
-        line += one, found++;
-    }
-    Wh_Log(L"[stuck] %s doesn't answer:%s", who, line.c_str());
-#endif
-}
-
-HANDLE g_watchThread = nullptr, g_watchStop = nullptr;
-DWORD WINAPI WatchThread(void*) {
-    while (WaitForSingleObject(g_watchStop, 5000) == WAIT_TIMEOUT) {
-        NoteStuck(L"the Dock", g_input);
-        NoteStuck(L"the Launchpad", launchpad::g_wnd);
-    }
     return 0;
 }
 
@@ -36515,10 +36289,6 @@ void AfterInit() {
     g_stop = false;
     g_thread = CreateThread(nullptr, 0, Thread, nullptr, 0, (DWORD*)nullptr);
     g_threadId = g_thread ? GetThreadId(g_thread) : 0;
-    if (Wh_GetIntSetting(L"suite.report")) {
-        g_watchStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
-    }
 }
 
 bool BringIfOpen(std::wstring const& id) {
@@ -36549,13 +36319,6 @@ void SettingsChanged() {
 
 void BeforeUninit() {
     g_stop = true;
-    if (g_watchThread) {
-        SetEvent(g_watchStop);
-        suite::JoinThread(g_watchThread, 9000);
-        CloseHandle(g_watchThread);
-        CloseHandle(g_watchStop);
-        g_watchThread = g_watchStop = nullptr;
-    }
     if (!g_thread) return;
     genie::StoreWatchStop();
     dock::StopSharingIconPositions();
@@ -41583,27 +41346,27 @@ void StopWatchingSettings();
 }
 #endif
 
+// Up to 1.5.6 the genie kept the pictures of the minimized windows in a folder, and there could be
+// a log. Now nothing seen on the screen leaves the memory: what those versions left is deleted.
+static void RemoveOldPictures() {
+    WCHAR root[MAX_PATH];
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    const std::wstring base = std::wstring(root) + L"\\MacSuite", folder = base + L"\\snap";
+    DeleteFileW((base + L"\\informe.log").c_str());
+    WIN32_FIND_DATAW found;
+    HANDLE find = FindFirstFileW((folder + L"\\*.bin*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do DeleteFileW((folder + L"\\" + found.cFileName).c_str()); while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(folder.c_str());
+}
+
 BOOL Wh_ModInit() {
     using namespace suite;
     if (IsHelperProcess() || IsFrozenStoreApp() || IsConsoleOnlyProcess()) return FALSE;
-#ifdef MACSUITE_APP
-    g_report = Wh_GetIntSetting(L"suite.report") != 0;
-    // For the report: how long a browser had been starting when this got into it, and what it took.
-    struct Entered {
-        ULONGLONG from = GetTickCount64();
-        ~Entered() {
-            WCHAR path[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
-            PCWSTR name = wcsrchr(path, L'\\');
-            if (!name || (_wcsicmp(name, L"\\msedge.exe") && _wcsicmp(name, L"\\chrome.exe"))) return;
-            FILETIME made, none, now;
-            GetSystemTimeAsFileTime(&now);
-            GetProcessTimes(GetCurrentProcess(), &made, &none, &none, &none);
-            auto ms = [](FILETIME t) { return (LONGLONG)(((ULONGLONG)t.dwHighDateTime << 32 | t.dwLowDateTime) / 10000); };
-            Log_All(L"[open] in %s %lld ms after its start, of which %llu were this", name + 1, ms(now) - ms(made), GetTickCount64() - from);
-        }
-    } entered;
-#endif
+    if (IsExplorer()) RemoveOldPictures();
     g_wanted = ReadParts();
     g_active = {};
     LoadLook();

@@ -25,7 +25,6 @@ namespace MacSuite
         double _raton = double.NaN, _paseo = -1, _fase;
         TimeSpan _antes; bool _moviendo;
 
-        public UIElement Isla => _isla;  // para las fotos
         static Color C(string s) => (Color)ColorConverter.ConvertFromString(s);
         static Brush B(string s) { var b = new SolidColorBrush(C(s)); b.Freeze(); return b; }
         static Brush Luz(double fuerte, double floja) => new LinearGradientBrush(Color.FromArgb((byte)(fuerte * 255), 255, 255, 255), Color.FromArgb((byte)(floja * 255), 255, 255, 255), 60);

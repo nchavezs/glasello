@@ -154,33 +154,6 @@ namespace MacSuite
         }
 
         public bool DePrueba => _prueba;
-        // Apagado de fábrica: apunta lo que hace, para guardarlo en un informe cuando algo falla.
-        public bool Informe => Leer(Lista[0].id, "suite.report") is int n && n != 0;
-        public void PonerInforme(bool si)
-        {
-            if (_prueba) { if (si) _memoria["suite.report"] = 1; else _memoria.Remove("suite.report"); return; }
-            using (var k = Clave(Lista[0].id, true))
-            {
-                if (k == null) throw new IOException(Tema.T("Glasello no está instalado.", "Glasello isn't installed."));
-                if (si) k.SetValue("suite.report", 1, RegistryValueKind.DWord); else k.DeleteValue("suite.report", false);
-            }
-            if (EnMarcha() == true) { Poner(false); Poner(true); }  // solo se mira al arrancar
-            if (!si) BorrarRegistro();
-        }
-        static void BorrarRegistro()
-        {
-            try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacSuite", "informe.log")); }
-            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
-        }
-        // El que dejaron las versiones que lo traían encendido.
-        public void LimpiarRegistro() { if (!_prueba && !Informe) BorrarRegistro(); }
-        public Dictionary<string, object> Valores()
-        {
-            var d = new Dictionary<string, object>();
-            using (var k = Clave(Lista[0].id, false)) foreach (var n in k?.GetValueNames() ?? new string[0]) d[n] = k.GetValue(n);
-            return d;
-        }
-
         // Con Windhawk abierto, los mods van en su motor (lo decide el servicio).
         public bool ConWindhawk()
         {

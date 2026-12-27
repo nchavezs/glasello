@@ -23,7 +23,7 @@ namespace MacSuite
                     if (args[1] == "si") return HyperTask.Poner();
                     HyperTask.Quitar(); return 0;
                 }
-                catch (Exception e) { File.WriteAllText(Path.Combine(Path.GetTempPath(), "Glasello-error.txt"), e.ToString()); return 1; }
+                catch (Exception) { return 1; }
             bool quitar = args.Contains("--desinstalar");
             var yo = System.Reflection.Assembly.GetExecutingAssembly().Location;
             if (quitar && yo.StartsWith(Instalacion.Carpeta, StringComparison.OrdinalIgnoreCase))
@@ -44,13 +44,12 @@ namespace MacSuite
                     else { if (Instalacion.Impedimento() != null) return 2; Instalacion.Instalar(!Instalacion.Instalado && Instalacion.AjustesPorTraer(), (t, n) => { }); }
                     return 0;
                 }
-                catch (Exception e) { File.WriteAllText(Path.Combine(Path.GetTempPath(), "Glasello-error.txt"), e.ToString()); return 1; }
+                catch (Exception) { return 1; }
             }
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/Estilo.xaml") });
             Tema.Forzado = args.Contains("--claro") ? false : args.Contains("--oscuro") ? true : (bool?)null;
             Tema.Aplicar(app.Resources);
-            if (args.Length > 1 && args[0] == "--fotos") { Ventana.Fotos(args[1]); return 0; }
             return app.Run(new Ventana(quitar, args.Contains("--actualizar") && Instalacion.Instalado, args.Contains("--prueba")));
         }
     }
@@ -198,29 +197,6 @@ namespace MacSuite
         {
             foreach (var (t, n) in new[] { (Tema.T("Preparando…", "Getting ready…"), .05), (Tema.T("Copiando archivos…", "Copying files…"), .25), (Tema.T("Guardando los ajustes…", "Saving the settings…"), .55), (Tema.T("Poniéndolo en marcha…", "Starting it…"), .8) })
             { paso(t, n); System.Threading.Thread.Sleep(900); }
-        }
-
-        // --fotos CARPETA: cada estado en un PNG, sin abrir nada en la pantalla.
-        public static void Fotos(string carpeta)
-        {
-            foreach (var (nombre, quitar, hacer) in new (string, bool, Action<Ventana>)[] {
-                ("1-inicio", false, v => v._escena.Fase(1, 0)), ("2-opcion", false, v => { v.Height = 532; v._escena.Fase(1, 0); v._extra.Children.Clear(); v.Opcion(Tema.T("Traer mis ajustes de Windhawk", "Bring my settings from Windhawk"), Tema.T("Lo tienes activo en Windhawk: se apagará allí para que no choquen. Tus otros mods no cambian.", "It is on in Windhawk."), true); }),
-                ("3-mitad", false, v => { v.Decir(Tema.T("Instalando", "Installing"), Tema.T("Guardando los ajustes…", "Saving the settings…")); v._escena.Fase(.55, 0); v._avance.Width = Ancho * .55; }),
-                ("4-listo", false, v => { v._escena.Fase(1, 0); v._escena.Avisar(Tema.T("Instalado", "Installed")); v._avance.Width = Ancho; v.Decir(Tema.T("Todo listo", "All set"), Tema.T("Tu escritorio ya ha cambiado. Los ajustes están en el primer menú de la barra y en Inicio.", "Your desktop has already changed.")); v.Boton(Tema.T("Cerrar", "Close"), false, v.Close); v.Boton(Tema.T("Abrir ajustes", "Open settings"), true, v.Close); }),
-                ("5-error", false, v => { v.Decir(Tema.T("No se pudo terminar", "Couldn't finish"), "Acceso denegado a la ruta de acceso 'C:\\Program Files'."); v.Boton(Tema.T("Cerrar", "Close"), false, v.Close); v.Boton(Tema.T("Reintentar", "Try again"), true, v.Close); }),
-                ("6-quitar", true, v => { }) })
-            {
-                var v = new Ventana(quitar, false, true); hacer(v);
-                var c = (FrameworkElement)v.Content; v.Content = null;
-                var marco = new Border { Child = c, Width = Ancho, Height = v.Height }; marco.SetResourceReference(Border.BackgroundProperty, "Fondo");
-                System.Windows.Documents.TextElement.SetFontFamily(marco, v.FontFamily);
-                if (nombre.StartsWith("4")) v._escena.Isla.RenderTransform = null;
-                marco.Measure(new Size(Ancho, v.Height)); marco.Arrange(new Rect(0, 0, Ancho, v.Height)); marco.UpdateLayout();
-                foreach (var x in new UIElement[] { v._titulo, v._texto, v._escena.Isla }) { x.BeginAnimation(OpacityProperty, null); x.Opacity = x == v._escena.Isla && !nombre.StartsWith("4") ? 0 : 1; }
-                var foto = new RenderTargetBitmap((int)Ancho * 2, (int)v.Height * 2, 192, 192, PixelFormats.Pbgra32); foto.Render(marco);
-                var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(foto));
-                using (var f = File.Create(Path.Combine(carpeta, nombre + ".png"))) png.Save(f);
-            }
         }
     }
 }

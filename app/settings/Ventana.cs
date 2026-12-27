@@ -115,7 +115,6 @@ namespace MacSuite
                 else if (e.Key == Key.Escape && _buscar.Text != "") _buscar.Text = "";
             };
             Closing += (s, e) => { foreach (var p in _pendientes.Values.ToList()) p(); };
-            if (Actualizar.Fuente != null) Loaded += async (s, e) => await Buscar();  // para probar una versión antes de publicarla
         }
 
         // ---- Actualizaciones: solo cuando se piden ----
@@ -293,29 +292,6 @@ namespace MacSuite
             filas.Children.Add(Accion(Tema.T("Actualizaciones", "Updates"), Tema.T("Solo se buscan cuando tú lo pides.", "Only checked when you ask."), null, _version)); filas.Children.Add(Linea());
             _marcha = Pulsar("", async () => await CambiarMarcha());
             filas.Children.Add(Accion(Tema.T("Apagar todo", "Turn everything off"), Tema.T("Windows vuelve a su aspecto normal. Tus ajustes se conservan.", "Windows goes back to its usual look. Your settings are kept."), null, _marcha));
-            filas.Children.Add(Linea());
-            Button registro = null; bool apunta = _datos.Informe;
-            registro = Pulsar(apunta ? Tema.T("Dejar de apuntar", "Stop logging") : Tema.T("Empezar", "Start logging"), async () =>
-            {
-                registro.IsEnabled = false; Exception mal = null;
-                await Task.Run(() => { try { _datos.PonerInforme(!apunta); } catch (Exception e) { mal = e; } });
-                if (_pagina == Acerca) { _contenido.Children.Clear(); PonerAcerca(); Estado(); }
-                if (mal != null) Avisar(Tema.T("No se pudo cambiar: ", "Couldn't change it: ") + (mal.InnerException ?? mal).Message);
-            });
-            if (!apunta) filas.Children.Add(Accion(Tema.T("Registro de fallos", "Problem log"), Tema.T("Actívalo si algo falla: apunta lo que pasa para poder guardar un informe. No se envía a ningún sitio.", "Turn it on if something goes wrong: it writes down what happens so you can save a report. Nothing is sent anywhere."), null, registro));
-            else
-            {
-                Button b = null;
-                b = Pulsar(Tema.T("Guardar informe", "Save report"), async () =>
-                {
-                    b.IsEnabled = false; WindowState = WindowState.Minimized; await Task.Delay(900);  // que no salga esta ventana en la foto
-                    string donde = null; Exception mal = null;
-                    await Task.Run(() => { try { donde = Informe.Guardar(_datos); } catch (Exception e) { mal = e; } });
-                    WindowState = WindowState.Normal; b.IsEnabled = true;
-                    Avisar(mal == null ? Tema.T("Guardado en el escritorio: ", "Saved on the desktop: ") + System.IO.Path.GetFileName(donde) : Tema.T("No se pudo guardar: ", "Couldn't save: ") + mal.Message);
-                }, true);
-                filas.Children.Add(Accion(Tema.T("Registro de fallos", "Problem log"), Tema.T("Un archivo en el escritorio con una foto de la pantalla, la versión de Windows y lo que falló. Cierra antes lo que no quieras que salga.", "A file on the desktop with a picture of the screen, the Windows version and what failed. Close first anything you don't want in it."), null, b, registro));
-            }
             _contenido.Children.Add(Grupo(Tema.T("Programa", "Program"), filas));
             filas = new StackPanel();
             filas.Children.Add(Accion(Tema.T("Código y novedades", "Code and news"), Tema.T("Es libre y gratis, con licencia GPL-3.0.", "Free and open source, under the GPL-3.0 license."), null, Pulsar(Tema.T("Ver en GitHub", "View on GitHub"), () => Abrir(Casa)))); filas.Children.Add(Linea());

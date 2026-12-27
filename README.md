@@ -61,20 +61,21 @@ Turn off other programs that change the taskbar, the Start menu or notifications
 
 ## Privacy
 
-Glasello has no account and no telemetry. It goes online only for these things:
+Glasello has no account, no telemetry and no log. What it sees on your screen stays in memory: the pictures of your windows that the animations use are never saved or sent.
+
+It goes online only for these things:
 
 - **Updates**, when you press *Check now*.
+- **Windows symbols.** Its engine, Windhawk's, downloads Microsoft's public symbol files for your version of Windows, to know where to connect.
 - **Icons.** The first time, it downloads the Launchpad, Finder and Trash icons from public GitHub repositories. You can turn this off.
 - **Recommended apps**, when you press *Download*. They come from their GitHub pages, and Glasello checks that each file is the expected one.
 - **Icon search**, when you ask for it. It sends the app's name to public catalogs such as Steam, the Microsoft Store and Wikipedia. If you add your own AI key, the name also goes to that service.
 
+It keeps on your PC, and only there, your settings, the icons you choose, and how many times you open each app from the Launchpad, for its list of frequent ones.
+
 ## Something wrong?
 
-1. In *Settings → About*, press *Start logging* and repeat what failed.
-2. Press *Save report*. It leaves a file on your desktop with a picture of the screen, your settings and the log. Close anything private before saving it.
-3. [Open an issue](https://github.com/nchavezs/glasello/issues) with your Windows version and what you were doing. Issues are public, so check the file before you attach it.
-
-The log is off until you turn it on, and nothing is sent by itself.
+[Open an issue](https://github.com/nchavezs/glasello/issues) with your Windows version and what you were doing. Issues are public: check any picture before you attach it.
 
 ## Build
 

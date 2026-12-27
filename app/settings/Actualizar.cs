@@ -18,16 +18,8 @@ namespace MacSuite
         const string Repo = "https://github.com/nchavezs/glasello", Instalador = "Glasello-Setup.exe";
         // La ficha de la última versión y su firma van en el repositorio, no con la descarga: así allí solo hay un archivo.
         const string Fichas = "https://raw.githubusercontent.com/nchavezs/glasello/main/update/";
-        public static string Fuente;  // --fuente http://localhost:…/ : para probar antes de publicar
         public static readonly Version Actual = Assembly.GetExecutingAssembly().GetName().Version;
         public static string Texto => Actual.ToString(3);
-
-        public static bool PonerFuente(string url)
-        {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || !u.IsLoopback) return false;
-            Fuente = u.AbsoluteUri.TrimEnd('/') + "/";
-            return true;
-        }
 
         static HttpWebResponse Pedir(string url)
         {
@@ -59,9 +51,8 @@ namespace MacSuite
         // La versión nueva, o null si ya está la última. Sin nada publicado todavía, también null.
         public static Novedad Buscar()
         {
-            var de = Fuente ?? Fichas;
             byte[] datos, firma;
-            try { datos = Bajar(de + "update.json", 65536); firma = Bajar(de + "update.json.sig", 4096); }
+            try { datos = Bajar(Fichas + "update.json", 65536); firma = Bajar(Fichas + "update.json.sig", 4096); }
             catch (WebException e) when ((e.Response as HttpWebResponse)?.StatusCode == HttpStatusCode.NotFound) { return null; }
             if (!Firmado(datos, firma)) throw new InvalidDataException(NoEsMia);
             var n = new JavaScriptSerializer().Deserialize<Novedad>(Encoding.UTF8.GetString(datos));
@@ -77,7 +68,7 @@ namespace MacSuite
             var archivo = Path.Combine(carpeta, Instalador);
             try
             {
-                using (var r = Pedir((Fuente ?? Repo + "/releases/download/v" + n.version + "/") + Instalador)) using (var s = r.GetResponseStream())
+                using (var r = Pedir(Repo + "/releases/download/v" + n.version + "/" + Instalador)) using (var s = r.GetResponseStream())
                 using (var f = File.Create(archivo))
                 {
                     var b = new byte[81920]; long van = 0;
