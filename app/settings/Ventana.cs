@@ -329,16 +329,8 @@ namespace MacSuite
                                 return System.IO.Path.Combine(c, "arke.exe");
             return null;
         }
-        // Las preferencias, antes de que arranque por primera vez. Si ya tiene las suyas, no se tocan.
-        static void PreferenciasDeArke()
-        {
-            var suyo = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Arke", "settings.json");
-            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(suyo));
-            using (var de = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("arke.json"))
-                try { using (var f = new System.IO.FileStream(suyo, System.IO.FileMode.CreateNew)) de.CopyTo(f); }
-                catch (System.IO.IOException) when (System.IO.File.Exists(suyo)) { }
-        }
-        static bool _arkePrueba;
+        static bool _arkePrueba, _arkeGustosPrueba;
+        bool GustosDeArke() => _datos.DePrueba ? _arkeGustosPrueba : AjustesArke.Puestos(AjustesArke.Archivo);
         Border FilaArke()
         {
             var donde = _datos.DePrueba ? (_arkePrueba ? "" : null) : DondeArke();
@@ -354,16 +346,39 @@ namespace MacSuite
                     if (f != 0) return f;
                     try
                     {
-                        PreferenciasDeArke();
+                        AjustesArke.Primeros(AjustesArke.Archivo);
                         var exe = DondeArke(); if (exe == null) return 1;
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "--background") { UseShellExecute = false })?.Dispose();  // al arrancar aplica lo suyo
                         return 0;
                     }
                     catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException || e is System.ComponentModel.Win32Exception) { return 1; }
                 });
-                Resultado(fin, Tema.T("Listo. Las carpetas se abren ahora con Arke.", "Done. Folders now open with Arke."), Tema.T("No se pudo instalar.", "Couldn't install it."));
+                Resultado(fin, GustosDeArke() ? Tema.T("Listo. Las carpetas se abren ahora con Arke.", "Done. Folders now open with Arke.")
+                    : Tema.T("Arke está instalado y conserva los ajustes que ya tenía.", "Arke is installed and keeps the settings it already had."), Tema.T("No se pudo instalar.", "Couldn't install it."));
             }, true);
             AutomationProperties.SetName(hacer, hacer.Content + " Arke");
+            if (donde != null && !GustosDeArke())
+            {
+                Button poner = null;
+                poner = Pulsar(Tema.T("Usar configuración recomendada", "Use recommended settings"), async () =>
+                {
+                    poner.IsEnabled = hacer.IsEnabled = false; poner.Content = Tema.T("Aplicando…", "Applying…");
+                    string copia = null; Exception mal = null;
+                    if (_datos.DePrueba) { await Task.Delay(900); _arkeGustosPrueba = true; }
+                    else await Task.Run(() => { try { copia = AjustesArke.Poner(donde, AjustesArke.Archivo); } catch (Exception e) { mal = e; } });
+                    if (_pagina == Apps) { _contenido.Children.Clear(); PonerApps(); }
+                    if (mal != null) Avisar(Tema.T("No se pudo cambiar: ", "Couldn't change it: ") + mal.Message);
+                    else Avisar(Tema.T("Arke usa ahora la configuración recomendada.", "Arke now uses the recommended settings."), copia == null ? (Action)null : async () =>
+                    {
+                        await Task.Run(() => { try { AjustesArke.Volver(donde, AjustesArke.Archivo, copia); } catch (Exception e) { mal = e; } });
+                        if (_pagina == Apps) { _contenido.Children.Clear(); PonerApps(); }
+                        if (mal != null) Avisar(Tema.T("No se pudo cambiar: ", "Couldn't change it: ") + mal.Message);
+                    });
+                });
+                AutomationProperties.SetName(poner, poner.Content + " Arke");
+                return Accion("Arke", Tema.T("Está instalado con otros ajustes. Los recomendados cambian su aspecto y hacen que abra las carpetas y arranque con Windows. Tus carpetas y favoritos se quedan.",
+                    "It is installed with other settings. The recommended ones change its look, and make it open folders and start with Windows. Your folders and favorites stay."), null, poner, hacer);
+            }
             return Accion("Arke", donde != null ? Tema.T("Explorador de archivos rápido, con pestañas y vistas previas. Se desinstala desde las apps de Windows.", "Fast file explorer with tabs and previews. You can uninstall it from the apps in Windows Settings.")
                 : Tema.T("Explorador de archivos rápido, con pestañas y vistas previas. Se instala ya configurado: abre las carpetas en lugar del Explorador y arranca con Windows. Es gratis y de código abierto.",
                     "Fast file explorer with tabs and previews. It comes already set up: it opens folders instead of File Explorer and starts with Windows. Free and open source."), null, hacer);
