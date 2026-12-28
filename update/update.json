@@ -1,7 +1,7 @@
 {
- "version": "1.5.7",
- "sha256": "97765444b31984c53433f130f1fca065843e52face2f0b58d47580ad82c08419",
- "tamano": 9224192,
- "notas": "Glasello ya no guarda en el equipo imágenes de tus ventanas ni ningún registro. Se quita el registro de fallos. El Dock no se queda ampliado al soltar un icono fuera, y puedes soltar una app en él para fijarla.",
- "notasEn": "Glasello no longer keeps pictures of your windows or any log on your PC, and the problem log is gone. The Dock doesn't stay magnified after an icon is let go outside it, and you can drop an app on it to keep it there."
+ "version": "1.5.8",
+ "sha256": "384d23ae606e50a4dcaedac0c3dd72751bebac64354f014c8b46372ed27432b3",
+ "tamano": 9226752,
+ "notas": "Si ya tenías Arke instalado, en Ajustes > Apps hay un botón para ponerle la configuración recomendada. Conserva tus carpetas y favoritos, y se puede deshacer.",
+ "notasEn": "If you already had Arke installed, Settings > Apps now has a button to give it the recommended settings. It keeps your folders and favorites, and you can undo it."
 }
