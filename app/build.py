@@ -146,6 +146,8 @@ def servicio(destino):
 
 
 def dotnet(proyecto, destino):
+    # Sin mirar si hay novedades del SDK: esa consulta se quedo colgada y la compilacion no acababa.
+    os.environ["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] = "true"
     correr(["dotnet", "build", str(proyecto), "-c", "Release", "-nologo", "-v", "q", "-o", str(destino), f"-p:Version={VERSION}"])
 
 

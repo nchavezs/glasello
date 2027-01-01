@@ -895,6 +895,64 @@ inline void HoldMinimizeAnimation(int who, bool hold) {
 bool AnimationsAllowed() {
     return true;
 }
+// Is an app in full screen in front? For the Dock and the top bar alike. What Windows says counts
+// when it can't be seen from here (another screen, a window of the shell's in front): with a game
+// that opens, comes or goes it is a second or more late, and says yes and no several times.
+// Meanwhile the game is a window for moments, of several sizes, sometimes another one each time,
+// and changes the screen's: both came out over it, and went in again. So one that has just come to
+// the front, or never did it before, and fills the screen, still does for a moment. (Only then: a
+// browser that leaves full screen, with F11 or a film, has them back at once.)
+struct FullWatch {
+    static constexpr ULONGLONG kSettles = 1500;
+    bool told = false, full = false;  // by Windows; and what is answered
+    HWND window = nullptr, last = nullptr;
+    DWORD pid = 0;
+    ULONGLONG until = 0, frontAt = 0;
+
+    static HWND Seen(HWND front, HMONITOR monitor) {
+        HWND w = GetForegroundWindow();
+        return w && w == front && IsWindowVisible(w) && !IsIconic(w) && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == monitor ? w : nullptr;
+    }
+    // Is the whole screen its own? Not its title bar's, if it has one: and maximized, with one, it isn't.
+    static bool Fills(HWND w, RECT const& screen) {
+        RECT in{};
+        POINT at{};
+        if (!w || GetPropW(w, L"NonRudeHWND") || (IsZoomed(w) && (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) == WS_CAPTION)) return false;
+        return GetClientRect(w, &in) && ClientToScreen(w, &at) && at.x <= screen.left && at.y <= screen.top &&
+               at.x + in.right >= screen.right && at.y + in.bottom >= screen.bottom;
+    }
+    // The first time of a program, as a game that has loaded in a window. (Not a browser's.)
+    std::set<DWORD> been;
+    bool NewToIt(HWND w, DWORD its) {
+        WCHAR cls[24]{};
+        GetClassNameW(w, cls, ARRAYSIZE(cls));
+        if (!wcsncmp(cls, L"Chrome_Widget", 13) || !wcsncmp(cls, L"Mozilla", 7)) return false;
+        if (been.size() > 64) been.clear();
+        return been.insert(its).second;
+    }
+    // The screen has changed, and that is part of it.
+    void Hold() { if (full) until = GetTickCount64() + kSettles; }
+
+    bool Look(HWND front, HMONITOR monitor, RECT const& screen) {
+        const ULONGLONG now = GetTickCount64();
+        HWND top = GetForegroundWindow();
+        if (!top && full && now < until) return true;  // between one and the next
+        if (window && IsIconic(window)) told = false;
+        HWND seen = Seen(front, monitor);
+        if (top && std::exchange(last, top) != top) frontAt = now;  // (`front` may be told of it later)
+        DWORD its = 0;
+        if (top) GetWindowThreadProcessId(top, &its);
+        if (Fills(seen, screen) || (told && !seen)) {
+            // (Something of the shell's over it, as what Alt+Tab shows, isn't another one.)
+            if (!full || (window != top && seen)) window = top, pid = its, until = NewToIt(top, its) || now - frontAt < 2500 ? now + kSettles : 0;
+            return full = true;
+        }
+        if (!full || now >= until || (window && IsIconic(window)) || !its || its != pid) return full = false;
+        if (top != window) window = top, until = now + kSettles;  // the game's next one
+        return true;
+    }
+};
+
 // A window that opened with its title bar under the top bar: maximized if it is
 // too big for the work area, as Zoom does; otherwise only moved down. Asked once
 // per window when it appears, from the process that has it at hand. The caller's
@@ -1315,6 +1373,7 @@ struct MacGenieGpu {
     virtual bool Draw(MacGenieShape const& shape, float tt, float shift, float fade) = 0;
     virtual void Wait() = 0;  // for the screen to take another frame
     virtual void Under(bool) {}  // is the window itself right under it, in the same place?
+    virtual void Fit(float, float, float, float) {}  // smaller or larger, from a point of its window
 };
 
 struct MacGenieAnimData {
@@ -2389,9 +2448,11 @@ struct MacGenieLanded {
         // of that window, with black bands): that goes on under the picture too.
         if (data->bare && shown < 1200) {
             RECT frame{};  // without the borders that can't be seen, as `at` is
+            MONITORINFO screen{sizeof(screen)};  // (that may not be of the size it was without the game)
+            GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &screen);
             if ((GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) == WS_CAPTION ||
                 (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
-                 !EqualRect(&frame, &at))) {
+                 !EqualRect(&frame, &at) && !EqualRect(&frame, &screen.rcMonitor))) {
                 rebuilt = true;
                 whole = 0;
                 return false;
@@ -2949,7 +3010,12 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
         lock.unlock();
         if (data->revealAtEnd) DwmFlush();
     }
-    if (data->isClosing) MacGenieFinishClose(data);
+    if (data->isClosing) {
+        // Over already, and there is nothing left of it to see: out of the way while its program
+        // goes, which can take two seconds, and for the Dock it was still flying.
+        if (hGhost) MacGenieSetCloak(hGhost, TRUE);
+        MacGenieFinishClose(data);
+    }
     if (data->opening) MacGenieHoldForWebPage(data->hRealWnd);
     // An app restored from before the mod was reloaded can minimize itself again
     // just as the genie shows it (Edge, Arke): a blink. The genie's last frame stays
@@ -3473,6 +3539,16 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
         return iconNow;
     };
 
+    // A game in full screen may bring its own size of screen with it, under the picture.
+    auto fit = [&] {
+        if (!gpu || !data->bare) return;
+        MONITORINFO now{sizeof(now)};
+        if (!GetMonitorInfoW(data->hMon, &now)) return;
+        const int wide = now.rcMonitor.right - now.rcMonitor.left, high = now.rcMonitor.bottom - now.rcMonitor.top;
+        const bool same = wide <= 0 || high <= 0 || W <= 0 || H <= 0;
+        gpu->Fit((float)(origLeft - boundLeft), (float)(origTop - boundTop), same ? 1 : (float)wide / W, same ? 1 : (float)high / H);
+    };
+
     // Time-based progress; frames paced at 2x refresh below (no per-frame
     // DwmFlush, same as the modern engine, so the classic warp hits the same
     // half-rate cliff only if its per-frame work ever exceeds the interval).
@@ -3505,6 +3581,7 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
                 if (gpu) gpu->Under(under);
                 still = false;
             } else if (still && !landed.Over(data)) {
+                fit();
                 if (gpu) gpu->Under(landed.Seen(data->hRealWnd));
                 Sleep(3);
                 continue;
@@ -3524,6 +3601,7 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
                                       followIcon(),           dockY,
                                       neckW,                  dockAbove};
             const float shift = dockOffsetY * MacGenieSmooth(tt);
+            fit();
             if (gpu) {
                 gpu->Draw(shape, tt, shift, fade);
             } else {
@@ -3672,7 +3750,12 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
         lock.unlock();
         if (data->revealAtEnd) DwmFlush();
     }
-    if (data->isClosing) MacGenieFinishClose(data);
+    if (data->isClosing) {
+        // Over already, and there is nothing left of it to see: out of the way while its program
+        // goes, which can take two seconds, and for the Dock it was still flying.
+        if (hGhost) MacGenieSetCloak(hGhost, TRUE);
+        MacGenieFinishClose(data);
+    }
     if (data->opening) MacGenieHoldForWebPage(data->hRealWnd);
     // An app restored from before the mod was reloaded can minimize itself again
     // just as the genie shows it (Edge, Arke): a blink. The genie's last frame stays
@@ -5458,6 +5541,15 @@ float4 PS(float4 at : SV_Position) : SV_Target {
         m_under = under;
     }
 
+    // The screen has gone to the size of the game, with the picture still up: it goes on filling it.
+    void Fit(float x, float y, float wide, float high) override {
+        if (!m_visual || (wide == m_wide && high == m_high)) return;
+        m_wide = wide, m_high = high;
+        m_visual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+        m_visual->SetTransform(D2D1::Matrix3x2F(wide, 0, 0, high, x * (1 - wide), y * (1 - high)));
+        m_composition->Commit();
+    }
+
     // With a game running the card may take frames as fast as they come, whatever it is
     // asked: thousands for each genie, with the card and a processor all to itself. So
     // never more than one for each refresh of the screen.
@@ -5486,6 +5578,7 @@ private:
     MacGeniePacer m_pacer;
     LONGLONG m_waited = 0;
     float m_place[4]{};    // the window's, in its own
+    float m_wide = 1, m_high = 1;  // see Fit
     float m_round = 7;     // inside the line round a corner
     bool m_lined = false;  // has it that line?
     bool m_under = false;
@@ -5559,6 +5652,49 @@ static std::shared_ptr<MacGenieGpu> MacGenieCard(bool prepare) {
     }
     if (prepare && !g_cardComing && !g_cardRefused) g_cardComing = MacGenieSpawnWorker(CardThread, nullptr);
     return nullptr;
+}
+
+// The screen as the desktop has it. A game in full screen can put it at a size of its own,
+// that goes with it when it is minimized. `away`: is it still at the game's?
+static bool GameDesktop(HWND w, RECT& desktop, bool* away = nullptr) {
+    MONITORINFOEXW screen{};
+    screen.cbSize = sizeof(screen);
+    if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &screen)) return false;
+    desktop = screen.rcMonitor;
+    if (away) *away = false;
+    DEVMODEW own{};
+    own.dmSize = sizeof(own);
+    if (!EnumDisplaySettingsW(screen.szDevice, ENUM_REGISTRY_SETTINGS, &own) || !own.dmPelsWidth || !own.dmPelsHeight) return true;
+    const RECT saved{desktop.left, desktop.top, desktop.left + (LONG)own.dmPelsWidth, desktop.top + (LONG)own.dmPelsHeight};
+    if (away) *away = !EqualRect(&saved, &desktop);
+    desktop = saved;
+    return true;
+}
+
+// The picture at another size, each pixel out of the four it falls among.
+static std::vector<DWORD> GameStretch(std::vector<DWORD> const& from, int w, int h, int wide, int high) {
+    std::vector<DWORD> to((size_t)wide * high);
+    suite::RowTeam team;
+    team.Run(0, high, [&](int first, int last) {
+        for (int y = first; y < last; y++) {
+            const int fy = (int)std::clamp<long long>(((2LL * y + 1) * h * 128) / high - 128, 0, (h - 1) * 256LL);
+            const int y0 = fy >> 8, y1 = std::min(y0 + 1, h - 1);
+            const DWORD b = fy & 255;
+            const DWORD *up = &from[(size_t)y0 * w], *low = &from[(size_t)y1 * w];
+            for (int x = 0; x < wide; x++) {
+                const int fx = (int)std::clamp<long long>(((2LL * x + 1) * w * 128) / wide - 128, 0, (w - 1) * 256LL);
+                const int x0 = fx >> 8, x1 = std::min(x0 + 1, w - 1);
+                const DWORD a = fx & 255;
+                auto mix = [](DWORD p, DWORD q, DWORD t) {
+                    const DWORD rb = (((p & 0x00FF00FF) * (256 - t) + (q & 0x00FF00FF) * t) >> 8) & 0x00FF00FF;
+                    const DWORD ag = ((p >> 8 & 0x00FF00FF) * (256 - t) + (q >> 8 & 0x00FF00FF) * t) & 0xFF00FF00;
+                    return rb | ag;
+                };
+                to[(size_t)y * wide + x] = mix(mix(up[x0], up[x1], a), mix(low[x0], low[x1], a), b);
+            }
+        }
+    });
+    return to;
 }
 
 // Follows one window. The game thread's only; nothing of it outlives that thread.
@@ -5652,6 +5788,12 @@ public:
     // The game has just gone: its copy takes its place until the genie's first frame.
     void Cover() {
         if (!m_cover || !m_chain) return;
+        // (All of the screen, if that isn't of the game's size any more: it stood in a corner.)
+        RECT desktop{};
+        if (m_place.bare && GameDesktop(window, desktop) && !EqualRect(&desktop, &m_place.frame)) {
+            SetWindowPos(m_cover, nullptr, desktop.left, desktop.top, desktop.right - desktop.left, desktop.bottom - desktop.top,
+                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+        }
         PlaceGenieFrame(m_cover, DockLocation{}, TRUE);
         HideCover(false);
     }
@@ -6399,7 +6541,34 @@ static void GameQuiet() {
     suite::HoldMinimizeAnimation(2, g_eye->Resting() || g_gamesBusy.load() || (g_eye->window && GetForegroundWindow() == g_eye->window));
 }
 
-static bool GameGoesDown(HWND w, bool closing) {
+// The screen is back at the desktop's size, or about to be: the picture fills it, as the game
+// did. At the game's own it was small, in a corner, and flew from there.
+static void GameToDesktop(HWND w, MacGenieGiven& shot) {
+    RECT desktop{};
+    bool away = false;
+    if (!shot.bare || !GameDesktop(w, desktop, &away) || EqualRect(&desktop, &shot.frame) ||
+        desktop.left != shot.frame.left || desktop.top != shot.frame.top) {
+        return;
+    }
+    const int had = shot.frame.right - shot.frame.left, tall = shot.frame.bottom - shot.frame.top;
+    const int wide = desktop.right - desktop.left, high = desktop.bottom - desktop.top;
+    if (had < 1 || tall < 1 || shot.pixels.size() != (size_t)had * tall || (long long)wide * high > MACGENIE_MAX_CANVAS_PIXELS) return;
+    shot.pixels = GameStretch(shot.pixels, had, tall, wide, high);
+    shot.frame = shot.window = desktop;
+    // It all goes by the screen there is when it starts.
+    for (int i = 0; away && i < 50 && !g_unloading.load(std::memory_order_relaxed); i++) {
+        Sleep(4);
+        if (!GameDesktop(w, desktop, &away)) break;
+    }
+    if (IsIconic(w)) g_eye->Cover();
+    // Where its icon is was said for the screen as it was, if the Dock hasn't moved yet.
+    RECT dock{};
+    if (shot.iconX && GetWindowRect(FindWindowW(suite::kOwnDockClass, nullptr), &dock) && dock.right - dock.left == had) {
+        shot.iconX += (wide - had) / 2;
+    }
+}
+
+static bool GameGoesDown(HWND w, bool closing, bool leaving = false) {
     if (closing || IsIconic(w)) g_eye->Cover();
     MacGenieGiven shot{};
     if (!g_eye->Take(shot)) {
@@ -6408,6 +6577,7 @@ static bool GameGoesDown(HWND w, bool closing) {
         return false;
     }
     shot.iconX = GameIconX(w, shot.iconX);
+    if (leaving) GameToDesktop(w, shot);
     if (!closing) {
         std::lock_guard<std::mutex> lock(g_gameLock);
         g_games[w].place = {shot.window, shot.frame, shot.iconX, shot.bare};
@@ -6622,7 +6792,7 @@ static void CALLBACK GameEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG, LONG, D
         }
         if (!own) {
             g_gamesBusy = true;
-            GameGoesDown(w, false);
+            GameGoesDown(w, false, true);
         }
     } else if (event == EVENT_SYSTEM_MINIMIZEEND) {
         if (w == g_eye->window) {
@@ -27460,6 +27630,9 @@ struct State {
     double hudStart = 0, hudTick = 0;
     RECT bannerAt{};
     bool registered = false, fullscreen = false, dark = true;
+    suite::FullWatch watch;
+    HWINEVENTHOOK frontMoves = nullptr;  // those of `movesOf`
+    HWND movesOf = nullptr;
     UINT dpi = 96;
     float width = 0, height = 24;  // logical px
     D2D1_RECT_F parts[kPartCount]{};
@@ -28419,15 +28592,23 @@ DWORD WINAPI SlowThread(void*) {
     ULONGLONG holdUntil[2] = {0, 0};  // after a radio is switched, what was asked for stands a moment:
     int holdValue[2] = {-1, -1};      // Windows reports the old state for a second or so
     wmc::GlobalSystemMediaTransportControlsSessionManager media{nullptr};
-    try {
-        media = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-    } catch (...) {}
     HANDLE wlan = nullptr;
-    DWORD version = 0;
-    if (WlanOpenHandle(2, nullptr, &version, &wlan) != ERROR_SUCCESS) wlan = nullptr;
+    ULONGLONG nextOpen = 0;
+    // (Not only once: as the PC starts, the services behind them may come later than this.)
+    auto open = [&] {
+        if ((media && wlan) || GetTickCount64() < nextOpen) return;
+        nextOpen = GetTickCount64() + 30000;
+        DWORD version = 0;
+        if (!wlan && WlanOpenHandle(2, nullptr, &version, &wlan) != ERROR_SUCCESS) wlan = nullptr;
+        try {
+            if (!media) media = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        } catch (...) {}
+    };
+    open();
     while (!g_stop) {
         WaitForSingleObject(g_work, 1000);
         if (g_stop) break;
+        open();
         try {
         if (int level = g_wantBrightness.exchange(-1); level >= 0) {
             float wanted = level / 100.0f;
@@ -29086,9 +29267,22 @@ void FitAppeared() {
     if (g->appeared.empty()) KillTimer(g->bar, kFitTimer);
 }
 
+void CheckFull();
+void CALLBACK AppChanged(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
+    if (g && object == OBJID_WINDOW && window == g->app) CheckFull();
+}
+
 void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
     if (!g) return;
     ReadForeground();
+    if (g->app != g->movesOf) {
+        if (g->frontMoves) UnhookWinEvent(g->frontMoves);
+        g->frontMoves = nullptr;
+        DWORD pid = 0;
+        const DWORD thread = (g->movesOf = g->app) ? GetWindowThreadProcessId(g->app, &pid) : 0;
+        if (thread) g->frontMoves = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, AppChanged, pid, thread, WINEVENT_OUTOFCONTEXT);
+    }
+    CheckFull();
     LookSoon();
 }
 
@@ -32297,6 +32491,30 @@ void Click(int part) {
     }
 }
 
+// Under the app in full screen that is in front, or back over the others: see FullWatch.
+void CheckFull() {
+    State& s = *g;
+    MONITORINFO screen{sizeof(screen)};
+    HMONITOR monitor = MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY);
+    GetMonitorInfoW(monitor, &screen);
+    const bool full = s.watch.Look(s.app, monitor, screen.rcMonitor);
+    if (full == s.fullscreen) return;
+    s.fullscreen = full;
+    // Its own card, with what darkens the rest: the bar goes up by itself (LiftBar),
+    // as it is, instead of turning plain and going under everything.
+    if (s.alert && !s.alertOver) return;
+    if (full && (s.settings.reveal || s.settings.revealDock)) {
+        SetTimer(s.bar, 3, 100, nullptr);
+    } else {
+        KillTimer(s.bar, 3);
+        ShowDock(false, false);
+        if (s.revealed) EndReveal();
+    }
+    SetWindowPos(s.bar, full ? HWND_BOTTOM : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    PlacePlate();
+    Invalidate(s.bar);
+}
+
 int PartAt(float x) {
     for (int i = 0; i < kPartCount; i++) {
         if (x >= g->parts[i].left && x < g->parts[i].right) return i;
@@ -32396,6 +32614,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == 2) {
                 SetTimer(hwnd, 2, s.quickLooks > 0 ? 60 : 150, nullptr);
+                CheckFull();
                 barplate::Below(hwnd);
                 barplate::Follow();
                 if (s.settings.adaptive) {
@@ -32421,6 +32640,7 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED:
             CloseMenu();
             CloseAlert(false);
+            s.watch.Hold();
             Position();
             return 0;
         case WM_SETTINGCHANGE:
@@ -32428,21 +32648,8 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_TB_APPBAR:
             if (wParam == ABN_FULLSCREENAPP) {
-                s.fullscreen = lParam != 0;
-                // Its own card, with what darkens the rest: the bar goes up by itself (LiftBar),
-                // as it is, instead of turning plain and going under everything.
-                if (s.alert && !s.alertOver) return 0;
-                if (s.fullscreen && (s.settings.reveal || s.settings.revealDock)) {
-                    SetTimer(hwnd, 3, 100, nullptr);
-                } else {
-                    KillTimer(hwnd, 3);
-                    ShowDock(false, false);
-                    if (s.revealed) EndReveal();
-                }
-                SetWindowPos(hwnd, s.fullscreen ? HWND_BOTTOM : HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                PlacePlate();
-                Invalidate(hwnd);
+                s.watch.told = lParam != 0;
+                CheckFull();
             } else if (wParam == ABN_POSCHANGED) {
                 Position();
             }
@@ -32575,7 +32782,7 @@ DWORD WINAPI BarThread(void*) {
                 }
                 if (FAILED(DwmFlush())) Sleep(8);
             }
-            for (HWINEVENTHOOK h : {hook, shown, uncloaked}) {
+            for (HWINEVENTHOOK h : {hook, shown, uncloaked, std::exchange(state.frontMoves, nullptr)}) {
                 if (h) UnhookWinEvent(h);
             }
         }
@@ -32713,7 +32920,7 @@ using suite::kOwnDockPlate;
 constexpr UINT kMsgSettings = WM_APP + 1, kMsgIcon = WM_APP + 2, kMsgTrash = WM_APP + 3, kMsgAppBar = WM_APP + 4,
                kMsgQuit = WM_APP + 5, kMsgBinChanged = WM_APP + 6, kMsgIcons = WM_APP + 7, kMsgBadges = WM_APP + 8;
 constexpr UINT kMsgBring = WM_APP + 9, kMsgFollow = suite::kDockFollow, kMsgLens = WM_APP + 11, kMsgMenu = WM_APP + 12;
-constexpr UINT_PTR kTimerScan = 1, kTimerWatch = 2, kTimerReveal = 3, kTimerShow = 4, kTimerEdge = 5, kTimerSpring = 6, kTimerGlass = 7, kTimerGlassLate = 8, kTimerFresh = 9, kTimerLens = 10, kTimerBin = 11;
+constexpr UINT_PTR kTimerScan = 1, kTimerWatch = 2, kTimerReveal = 3, kTimerShow = 4, kTimerEdge = 5, kTimerSpring = 6, kTimerGlass = 7, kTimerGlassLate = 8, kTimerFresh = 9, kTimerLens = 10, kTimerBin = 11, kTimerFull = 12;
 constexpr WCHAR kEdgeClass[] = L"MacSuite.Dock10Edge";
 constexpr WCHAR kMenuClass[] = L"MacSuite.Dock10Menu";
 #ifdef DOCK10_HARNESS
@@ -32791,6 +32998,7 @@ struct State {
     wuc::CompositionRoundedRectangleGeometry shape{nullptr}, rimShape{nullptr};
     wuc::SpriteVisual core{nullptr}, shine{nullptr}, shade{nullptr};  // of clear glass (see ClearGlass)
     std::unique_ptr<Lens, ForgetLens> lens;  // clear glass that bends what is behind
+    bool lensOwed = false;  // to be made once the Dock is back
     int lensFailures = 0, lensLost = 0, lensCalm = 0;  // in a row, ever, and seconds since
     bool lensLate = false;    // what is behind isn't where it was
     wuc::ShapeVisual rim{nullptr};
@@ -32817,7 +33025,7 @@ struct State {
     bool quitting = false;  // told to end while a menu was open
     bool dropping = false;  // files are being dragged over it
     bool waiting = false;   // the pointer is at the edge, and it is about to come
-    bool over = false, away = false, moving = false, menu = false, covered = false, fullscreen = false, bar = false;
+    bool over = false, away = false, moving = false, menu = false, covered = false, bar = false;
     ULONGLONG revealUntil = 0;
     LARGE_INTEGER last{};
     int hover = -1;
@@ -32827,6 +33035,9 @@ struct State {
     HWINEVENTHOOK frontMoves = nullptr;  // whether the window in front is maximized or not
     HWND watched = nullptr;
     bool frontZoomed = false;
+    // Put away for an app in full screen.
+    bool full = false;
+    suite::FullWatch watch;
     std::vector<HWND> bins;  // see Bins
     std::vector<int> published;
 };
@@ -33330,6 +33541,11 @@ struct Lens {
     };
 
     RECT area{};  // on the screen
+    // Where the glass itself is, for the Dock and the top bar. A window that only comes near it, as
+    // a maximized one, or that fills the screen, isn't put in: a browser playing a film stood still,
+    // one time in three, if it was in the capture as it went to full screen (its Present never came
+    // back from the card's driver). It also spares a picture for each frame of that film.
+    RECT glass{};
     int w = 0, h = 0;
     static constexpr int smaller = 2;
     float blur = 0, blurEdge = 0;
@@ -33353,6 +33569,7 @@ struct Lens {
     // From here on, also of the capture's thread.
     std::mutex lock;
     std::atomic<bool> closed{false}, ready{false};
+    std::atomic<bool> resting{false};  // put away: what comes meanwhile is empty
     std::atomic<int> calls{0};  // of the capture, under way
     bool stale = false;
     winrt::com_ptr<ID3D11Device> device;
@@ -33363,6 +33580,7 @@ struct Lens {
     winrt::com_ptr<ID3D11SamplerState> sampler;
     winrt::com_ptr<ID3D11Buffer> constants;
     Picture first, second, mild, soft;
+    winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wrapped{nullptr};
     wgc::Direct3D11CaptureFramePool pool{nullptr};
     wgc::GraphicsCaptureSession session{nullptr};
     wgc::Direct3D11CaptureFrame frame{nullptr};
@@ -33421,12 +33639,9 @@ struct Lens {
         for (Picture* p : {&first, &second, &mild, &soft}) *p = NewPicture();
 
         Update(false);
-        winrt::com_ptr<::IInspectable> wrapped;
-        winrt::check_hresult(wrap(dxgi.get(), wrapped.put()));
-        const auto item = wgc::GraphicsCaptureItem::CreateFromVisual(behind);
-        pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>(),
-                                                                  wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
-        session = pool.CreateCaptureSession(item);
+        winrt::com_ptr<::IInspectable> raw_;
+        winrt::check_hresult(wrap(dxgi.get(), raw_.put()));
+        wrapped = raw_.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
         // As often as the screen, and no more: with two in one of its frames, those of a genie
         // came late, and torn.
         DWM_TIMING_INFO beat{sizeof(beat)};
@@ -33435,13 +33650,33 @@ struct Lens {
         const bool known = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &beat)) && beat.qpcRefreshPeriod;
         period = known ? (INT64)(beat.qpcRefreshPeriod * 9800000 / second.QuadPart) : 160000;
         period = std::clamp<INT64>(period, 20000, 160000);
-        if (auto pace = session.try_as<ICapturePace>()) pace->put_MinUpdateInterval(period);
+        Watch();
+    }
+
+    INT64 Pace() const { return slow ? std::max<INT64>(period, std::min<INT64>(2 * period, 160000)) : period; }
+
+    void Watch() {
+        const auto item = wgc::GraphicsCaptureItem::CreateFromVisual(behind);
+        pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
+        session = pool.CreateCaptureSession(item);
+        if (auto pace = session.try_as<ICapturePace>()) pace->put_MinUpdateInterval(Pace());
         pool.FrameArrived([this](auto&&, auto&&) {
             ++calls;
             try { Arrived(); } catch (...) { Lost(); }
             --calls;
         });
         session.StartCapture();
+    }
+
+    // (`resting` or `closed` first: what is under way gives up.)
+    void StopWatching() {
+        try {
+            if (session) session.Close();
+            if (pool) pool.Close();
+        } catch (...) {}
+        for (int i = 0; i < 500 && calls > 0; i++) Sleep(2);
+        std::lock_guard hold(lock);
+        source = nullptr, frame = nullptr, session = nullptr, pool = nullptr;
     }
 
     void Compile() {
@@ -33507,6 +33742,7 @@ struct Lens {
             // (Around the frame there is a border that isn't seen, and isn't in the thumbnail.)
             if (FAILED(DwmGetWindowAttribute(next, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) frame = all;
             if (!IntersectRect(&part, &frame, &area)) continue;
+            if (RECT touched; !desktop && !IsRectEmpty(&glass) && (!IntersectRect(&touched, &frame, &glass) || FillsScreen(next, frame))) continue;
             // (Of the tiny ones that programs keep for themselves, never seen, Windows gives a white card.)
             if (frame.right - frame.left < 24 || frame.bottom - frame.top < 24) continue;
             if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcsncmp(cls, L"MacSuite.Dock10", 15)) continue;
@@ -33537,6 +33773,14 @@ struct Lens {
         return SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
     }
 
+    // (Not what is see-through: the Launchpad, a genie.)
+    static bool FillsScreen(HWND w, RECT const& frame) {
+        MONITORINFO screen{sizeof(screen)};
+        if ((GetWindowLongPtrW(w, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &screen)) return false;
+        RECT const& all = screen.rcMonitor;
+        return frame.left <= all.left && frame.top <= all.top && frame.right >= all.right && frame.bottom >= all.bottom;
+    }
+
     static DWM_THUMBNAIL_PROPERTIES Shown(Behind const& b) {
         DWM_THUMBNAIL_PROPERTIES p{};
         p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
@@ -33556,8 +33800,20 @@ struct Lens {
         }
     }
 
+    // The layers in their order: from the top, as the windows are.
+    void Arrange() {
+        behind.Children().RemoveAll();
+        at = 8;
+        for (auto const& b : windows) {
+            for (auto const& old : replaced) if (old.over == b.window) behind.Children().InsertAtBottom(old.had.visual);
+            if (!b.visual) continue;
+            behind.Children().InsertAtBottom(b.visual);
+            for (auto old = replaced.rbegin(); old != replaced.rend(); ++old) if (!old->over && old->had.window == b.window) behind.Children().InsertAtBottom(old->had.visual);
+        }
+    }
+
     void Update(bool again) {
-        if (!hidden || closed) return;
+        if (!hidden || closed || resting) return;
         at = 1;
         auto now = Look_();
         at = 2;
@@ -33573,12 +33829,7 @@ struct Lens {
             auto& b = now[i];
             auto had = std::find_if(windows.begin(), windows.end(), [&](Behind const& o) { return o.window == b.window && o.visual; });
             const bool resized = had != windows.end() && !EqualRect(&b.part, &had->part);
-            if (resized) {
-                LARGE_INTEGER now_, second;
-                QueryPerformanceCounter(&now_);
-                QueryPerformanceFrequency(&second);
-                holdUntil = now_.QuadPart + second.QuadPart * 30 / 1000;
-            }
+            if (resized) Hold(30);
             if (had == windows.end() || resized || (again && had->young && settling > 1)) {
                 auto props = Shown(b);
                 winrt::com_ptr<::IUnknown> made;
@@ -33625,44 +33876,66 @@ struct Lens {
             old.visual = nullptr, old.id = nullptr;
             moved = true;
         }
-        if (moved) {
-            at = 7;
-            behind.Children().RemoveAll();
-            at = 8;
-            for (auto const& b : now) {
-                for (auto const& old : replaced) if (old.over == b.window) behind.Children().InsertAtBottom(old.had.visual);
-                if (!b.visual) continue;
-                behind.Children().InsertAtBottom(b.visual);
-                for (auto old = replaced.rbegin(); old != replaced.rend(); ++old) if (!old->over && old->had.window == b.window) behind.Children().InsertAtBottom(old->had.visual);
-            }
-        }
+        // (What is left in `windows` is what is no longer there.)
+        windows.swap(now);
+        at = 7;
+        if (moved) Arrange();
         at = 9;
         if (moved || changed) hiddenDevice->Commit();
-        if (!again && tell && std::any_of(now.begin(), now.end(), [](Behind const& b) { return b.young; })) {
+        if (!again && tell && std::any_of(windows.begin(), windows.end(), [](Behind const& b) { return b.young; })) {
             settling = 4;
             SetTimer(tell, kTimerLens, 80, nullptr);
         }
-        for (auto& old : windows) if (old.id) DwmUnregisterThumbnail(old.id);
-        windows = std::move(now);
+        for (auto& old : now) if (old.id) DwmUnregisterThumbnail(old.id);
     }
 
     // While a genie flies, in every other frame of a fast screen: it needs the time more.
     void Slow(bool on) {
-        if (on == slow || !session) return;
+        if (on == slow) return;
         slow = on;
+        if (!session) return;
         try {
-            if (auto pace = session.try_as<ICapturePace>()) pace->put_MinUpdateInterval(on ? std::max<INT64>(period, std::min<INT64>(2 * period, 160000)) : period);
+            if (auto pace = session.try_as<ICapturePace>()) pace->put_MinUpdateInterval(Pace());
         } catch (...) {}
     }
 
-    // Nothing to draw while the Dock is put away.
+    // Nothing to draw while the Dock is put away. Nor is it enough to hide what is behind: Windows
+    // went on giving a picture of it for every frame of the film or the game in full screen. And
+    // with the capture left open and nothing in it, Edge, going to full screen with a film, stood
+    // still half the times until it came out again. So it is closed, and another opened later.
     void Rest(bool on) {
         try {
-            if (!behind || behind.IsVisible() == !on) return;
-            behind.IsVisible(!on);
-            if (!on) Refresh();
+            if (!behind || closed || resting == on) return;
+            if (on) {
+                resting = true;
+                StopWatching();
+                behind.Children().RemoveAll();
+                hiddenDevice->Commit();
+                Forget();
+                return;
+            }
+            Hold(60);  // the new ones come empty
+            resting = false;
+            Refresh();
+            if (closed) return;
             hiddenDevice->Commit();
+            Watch();
         } catch (...) { Lost(); }
+    }
+
+    void Forget() {
+        for (auto& b : windows) if (b.id) DwmUnregisterThumbnail(b.id);
+        for (auto& old : replaced) DwmUnregisterThumbnail(old.had.id);
+        windows.clear(), replaced.clear();
+        settling = 0;
+    }
+
+    // What is seen stays as it is for so many ms.
+    void Hold(int ms) {
+        LARGE_INTEGER now_, second;
+        QueryPerformanceCounter(&now_);
+        QueryPerformanceFrequency(&second);
+        holdUntil = now_.QuadPart + second.QuadPart * ms / 1000;
     }
 
     // Where the plate is now. Drawn again if that is somewhere else.
@@ -33712,10 +33985,15 @@ struct Lens {
 
     void Arrived() {
         // (What was seen stays meanwhile; the newest is taken after that.)
-        for (LARGE_INTEGER now_; QueryPerformanceCounter(&now_) && now_.QuadPart < holdUntil && !closed;) Sleep(2);
-        std::lock_guard hold(lock);
-        if (closed) return;
         wgc::Direct3D11CaptureFrame newest{nullptr};
+        for (LARGE_INTEGER now_; QueryPerformanceCounter(&now_) && now_.QuadPart < holdUntil && !closed && !resting;) {
+            Sleep(2);
+            // (Not left to pile up: with no room for more, the last one would be from too early.)
+            std::lock_guard hold(lock);
+            while (auto one = closed || resting ? nullptr : pool.TryGetNextFrame()) newest = one;
+        }
+        std::lock_guard hold(lock);
+        if (closed || resting || !pool) return;
         while (auto one = pool.TryGetNextFrame()) newest = one;
         if (!newest) return;
         at = 20;
@@ -33754,15 +34032,8 @@ struct Lens {
             std::lock_guard hold(lock);
             closed = true;
         }
-        try {
-            if (session) session.Close();
-            if (pool) pool.Close();
-        } catch (...) {}
-        for (int i = 0; i < 500 && calls > 0; i++) Sleep(2);
-        frame = nullptr, session = nullptr, pool = nullptr;
-        for (auto& b : windows) if (b.id) DwmUnregisterThumbnail(b.id);
-        for (auto& old : replaced) DwmUnregisterThumbnail(old.had.id);
-        windows.clear(), replaced.clear();
+        StopWatching();
+        Forget();
         behind = nullptr, visual = nullptr, hiddenDevice = nullptr;
         try { if (hidden) hidden.Close(); } catch (...) {}
         hidden = nullptr;
@@ -33819,6 +34090,9 @@ void SetLens(bool wanted, dock::Material const& m, bool systemLight) {
     area.top = area.bottom - high;
     const float blur = std::max(m.blur, 0.2f) * s;
     if (g->lens && (!EqualRect(&area, &g->lens->area) || g->lens->blur != blur || g->lens->owner != g->glass || g->lens->closed)) DropLens();
+    // (Not now over a game: with the screen's size changing, one was made and put away each time.)
+    g->lensOwed = !g->lens && g->away;
+    if (g->lensOwed) return;
     try {
         const bool fresh = !g->lens;
         if (fresh) g->lens.reset(new Lens);
@@ -33832,6 +34106,7 @@ void SetLens(bool wanted, dock::Material const& m, bool systemLight) {
             l.look.size[0] = (float)(area.right - area.left), l.look.size[1] = (float)high, l.look.size[3] = 12 * s;
         }
         if (fresh) {
+            l.glass = {area.left, area.bottom - (LONG)(Px(g_dockBottomGap) + Px(g_dockHeight)) + 4, area.right, area.bottom};
             l.Open(g->glass, g->input, area, blur, std::min(blur, 1.7f * s), g->compositor);
             g->core.Parent().Children().InsertAbove(l.visual, g->core);
             SetTimer(g->input, kTimerLens, 1000, nullptr);
@@ -34425,6 +34700,9 @@ void PlaceInput() {
     if (now.left != x || now.top != y || now.right - now.left != w || now.bottom - now.top != h) {
         SetWindowPos(g->input, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
     }
+    // Nothing of it over an app in full screen, where it isn't called out from the edge: the pointer
+    // stayed on it after a click here, and a game with the screen for itself lost it.
+    if (g_input && (IsWindowVisible(g->input) != FALSE) == g->full) ShowWindow(g->input, g->full ? SW_HIDE : SW_SHOWNA);
 }
 
 // As on a Mac, there is one Dock and it goes to the screen that asks for it: the pointer
@@ -34457,7 +34735,15 @@ void PlaceWindows() {
     HMONITOR monitor = g->monitor;
     UINT dpiX = 96, dpiY = 96;
     GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
-    g->screen = info.rcMonitor;
+    const RECT had = std::exchange(g->screen, info.rcMonitor);
+    if (!IsRectEmpty(&had) && !EqualRect(&had, &g->screen)) {
+        g->watch.Hold();
+        // A game that puts the screen at a size of its own, each time it comes and goes: in the
+        // middle of the new one at once. From where they were, the icons all went gliding across.
+        g->plateWidth = 0;
+        for (auto& item : g->items) item->at = -1;
+        for (auto& item : g->leaving) item->at += ((g->screen.right - g->screen.left) - (had.right - had.left)) / 2.0f;
+    }
     g->scale = dpiX / 96.0f;
     const int h = g->viewH = ViewHeight();
     int y = g->screen.bottom - h;
@@ -34646,10 +34932,19 @@ bool MaximizedInFront() {
     return MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == g->monitor;
 }
 
+bool FullInFront() { return suite::FullWatch::Fills(suite::FullWatch::Seen(g->front, g->monitor), g->screen); }
+
 void Decide() {
     const bool wait = g->over || g->menu || LaunchpadOpen() || GetTickCount64() < g->revealUntil;
-    const bool away = g->fullscreen || g->covered || (dock::g_autoHide && !wait && MaximizedInFront());
-    if (away == g->away) return;
+    const bool was = std::exchange(g->full, g->watch.Look(g->front, g->monitor, g->screen));
+    // Looked at again meanwhile: not every change of a window is told.
+    if (g->full) SetTimer(g->input, kTimerFull, 400, nullptr);
+    else KillTimer(g->input, kTimerFull);
+    const bool away = g->full || g->covered || (dock::g_autoHide && !wait && MaximizedInFront());
+    if (away == g->away) {
+        if (was != g->full) PlaceInput();
+        return;
+    }
     g->away = away;
     if (away) g->hover = -1;
     if (g->lens) {
@@ -34659,6 +34954,7 @@ void Decide() {
     Slide(away);
     StartFrames();
     PlaceInput();
+    if (!away && std::exchange(g->lensOwed, false)) ApplyLook();
 }
 
 // ---- The glass, lost and found ----
@@ -35566,7 +35862,7 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     GetWindowRect(w, &r);
                     // (With an icon in the hand it goes on: it is let go out there, and then nothing else says so.)
                     if (!g->menu && !g->dragged && !PtInRect(&r, p)) KillTimer(w, wp), Leave();
-                } else if (wp == kTimerReveal) {
+                } else if (wp == kTimerReveal || wp == kTimerFull) {
                     KillTimer(w, wp);
                     Decide();
                 } else if (wp == kTimerSpring) {  // files held over an app: its window comes, to drop them there
@@ -35607,7 +35903,7 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     g->waiting = false;
                     POINT p{};
                     GetCursorPos(&p);
-                    if (g->away && !g->fullscreen && p.y >= g->screen.bottom - 2) {
+                    if (g->away && !g->full && p.y >= g->screen.bottom - 2) {
                         g->pointer = (float)(p.x - g->screen.left);
                         g->revealUntil = GetTickCount64() + 700;
                         SetTimer(w, kTimerReveal, 750, nullptr);
@@ -35725,7 +36021,7 @@ LRESULT CALLBACK InputProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             case kMsgAppBar:
-                if (wp == ABN_FULLSCREENAPP) g->fullscreen = lp != 0, Decide();
+                if (wp == ABN_FULLSCREENAPP) g->watch.told = lp != 0, Decide();
                 if (wp == ABN_POSCHANGED) Reserve(true);
                 return 0;
             case WM_POWERBROADCAST:   // back from sleep
@@ -35938,7 +36234,7 @@ void CALLBACK FrontMoved(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG, 
     g->lensLate = true;
     if (IsIconic(w)) return;
     const bool zoomed = IsZoomed(w);
-    if (zoomed == g->frontZoomed) return;
+    if (zoomed == g->frontZoomed && FullInFront() == g->full) return;
     g->zoomed[w] = zoomed;
     g->frontZoomed = zoomed;
     try { Decide(); } catch (...) {}
@@ -35950,6 +36246,7 @@ void WatchFront() {
     g->frontMoves = nullptr;
     g->watched = g->front;
     g->frontZoomed = g->front && IsZoomed(g->front);
+    g->watch.frontAt = GetTickCount64();
     if (!g->front) return;
     DWORD pid = 0;
     const DWORD thread = GetWindowThreadProcessId(g->front, &pid);
@@ -36016,6 +36313,7 @@ void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG 
     }
     g->lensLate = true;
     if (event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND) TellSize(w, event == EVENT_SYSTEM_MINIMIZESTART);
+    if (event == EVENT_SYSTEM_MINIMIZEEND && w == g->front) g->watch.frontAt = GetTickCount64();
     SetTimer(g->input, kTimerScan, 60, nullptr);
     // A genie behind the glass changes in every frame, and the glass has to follow it: late,
     // the light of the window stayed around the icons after it had gone by.
@@ -36481,6 +36779,7 @@ void SetLens() {
             }
         }
         if (fresh) {
+            l.glass = {bar.left, bar.top, bar.right, bar.bottom - (bends ? (LONG)(kBelow * f) : 0) - 2};
             l.Open(s->window, s->window, area, blur, edge, s->compositor);
             l.Slow(true);  // hardly anything moves under it
             s->root.Children().InsertAbove(l.visual, s->back);
