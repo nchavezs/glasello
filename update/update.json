@@ -1,7 +1,7 @@
 {
- "version": "1.5.8",
- "sha256": "384d23ae606e50a4dcaedac0c3dd72751bebac64354f014c8b46372ed27432b3",
- "tamano": 9226752,
- "notas": "Si ya tenías Arke instalado, en Ajustes > Apps hay un botón para ponerle la configuración recomendada. Conserva tus carpetas y favoritos, y se puede deshacer.",
- "notasEn": "If you already had Arke installed, Settings > Apps now has a button to give it the recommended settings. It keeps your folders and favorites, and you can undo it."
+ "version": "1.5.9",
+ "sha256": "c0d3feb5e97e33a12681d958cd03cd7ce26bf4f05f7405c07a49c46047a0e8bb",
+ "tamano": 9243648,
+ "notas": "Los vídeos ya no se congelan en Edge al ponerlos a pantalla completa. La barra y el Dock no parpadean al abrir un juego ni al volver a él, y los juegos que cambian la resolución entran y salen del Dock a su tamaño. Menos consumo con vídeos y juegos a pantalla completa.",
+ "notasEn": "Videos no longer freeze in Edge when they go full screen. The menu bar and the Dock no longer flicker when a game opens or comes back, and games that change the resolution fly to and from the Dock at their full size. Less work for the computer while a video or a game is in full screen."
 }
